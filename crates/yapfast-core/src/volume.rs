@@ -71,6 +71,10 @@ static VOLUMES: LazyLock<[RwLock<HashMap<String, f32>>; 2]> = LazyLock::new(Defa
 static MUTED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default);
 /// Those whose soundboard sounds this account doesn't hear.
 static SOUNDBOARD_MUTED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default);
+/// Those whose watched screen-share audio this account mutes locally.
+static STREAM_MUTED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default);
+/// Those whose camera video this account disables locally.
+static VIDEO_DISABLED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default);
 static CHANGED: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
 
 /// The microphone's and the speakers' gains in every call, as f32 bits.
@@ -142,10 +146,50 @@ pub fn soundboard_muted(person: &str) -> bool {
     SOUNDBOARD_MUTED.read().unwrap().contains(person)
 }
 
+/// Mutes `person`'s stream audio for this account alone, keeping their
+/// stream volume for when they're unmuted, or unmutes it.
+pub fn mute_stream(person: &str, muted: bool) {
+    let changed = {
+        let mut set = STREAM_MUTED.write().unwrap();
+        if muted {
+            set.insert(person.to_owned())
+        } else {
+            set.remove(person)
+        }
+    };
+    if changed {
+        CHANGED.send_modify(|changes| *changes += 1);
+    }
+}
+
+/// Whether `person`'s stream audio is muted for this account.
+pub fn stream_muted(person: &str) -> bool {
+    STREAM_MUTED.read().unwrap().contains(person)
+}
+
+/// Disables or re-enables receiving/showing `person`'s camera video locally.
+pub fn disable_video(person: &str, disabled: bool) {
+    let mut set = VIDEO_DISABLED.write().unwrap();
+    if disabled {
+        set.insert(person.to_owned());
+    } else {
+        set.remove(person);
+    }
+}
+
+/// Whether `person`'s camera video is locally disabled for this account.
+pub fn video_disabled(person: &str) -> bool {
+    VIDEO_DISABLED.read().unwrap().contains(person)
+}
+
 /// How loud `person` plays: as chosen, times the speakers' volume, or
 /// silent while muted here.
 pub fn heard(kind: Kind, person: &str) -> f32 {
-    if kind == Kind::Voice && muted(person) {
+    let muted_here = match kind {
+        Kind::Voice => muted(person),
+        Kind::Stream => stream_muted(person),
+    };
+    if muted_here {
         0.0
     } else {
         get(kind, person) * speakers()
@@ -240,6 +284,36 @@ mod tests {
         assert!(!muted("volume-test-6"), "their voice plays");
         mute_soundboard("volume-test-6", false);
         assert!(!soundboard_muted("volume-test-6"));
+    }
+
+    #[test]
+    fn a_stream_mute_silences_the_stream_and_keeps_its_volume() {
+        let _speakers = SPEAKERS_SET.lock().unwrap();
+        set_speakers(1.0);
+        set(Kind::Stream, "volume-test-stream", 0.5);
+        set(Kind::Voice, "volume-test-stream", 0.8);
+        let changes = changes();
+        mute_stream("volume-test-stream", true);
+        assert!(changes.has_changed().unwrap());
+        assert!(stream_muted("volume-test-stream"));
+        assert_eq!(heard(Kind::Stream, "volume-test-stream"), 0.0);
+        assert_eq!(heard(Kind::Voice, "volume-test-stream"), 0.8);
+        assert_eq!(get(Kind::Stream, "volume-test-stream"), 0.5);
+        mute_stream("volume-test-stream", false);
+        assert!(!stream_muted("volume-test-stream"));
+        assert_eq!(heard(Kind::Stream, "volume-test-stream"), 0.5);
+    }
+
+    #[test]
+    fn disabling_video_tracks_per_person_without_muting_audio() {
+        let _speakers = SPEAKERS_SET.lock().unwrap();
+        set_speakers(1.0);
+        set(Kind::Voice, "volume-test-cam", 0.7);
+        disable_video("volume-test-cam", true);
+        assert!(video_disabled("volume-test-cam"));
+        assert_eq!(heard(Kind::Voice, "volume-test-cam"), 0.7);
+        disable_video("volume-test-cam", false);
+        assert!(!video_disabled("volume-test-cam"));
     }
 
     #[test]

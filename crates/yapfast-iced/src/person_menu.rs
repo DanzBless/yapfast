@@ -145,6 +145,8 @@ fn voice_ticks(
     move |choice| match choice {
         MenuChoice::LocalMute => Some(yapfast_core::volume::muted(&user)),
         MenuChoice::SoundboardMute => Some(yapfast_core::volume::soundboard_muted(&user)),
+        MenuChoice::StreamMute => Some(yapfast_core::volume::stream_muted(&user)),
+        MenuChoice::DisableVideo => Some(yapfast_core::volume::video_disabled(&user)),
         MenuChoice::SelfMute => Some(muted),
         MenuChoice::SelfDeafen => Some(deafened),
         MenuChoice::ServerMute => Some(server_muted),
@@ -618,6 +620,8 @@ fn voice_row(choice: MenuChoice) -> bool {
         choice,
         MenuChoice::LocalMute
             | MenuChoice::SoundboardMute
+            | MenuChoice::StreamMute
+            | MenuChoice::DisableVideo
             | MenuChoice::SelfMute
             | MenuChoice::SelfDeafen
             | MenuChoice::ServerMute

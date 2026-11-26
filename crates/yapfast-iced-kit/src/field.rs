@@ -1407,7 +1407,9 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                         Some(key::Named::Enter | key::Named::Tab) if !modifiers.shift() => {
                             return publish(shell, Event::Choose);
                         }
-                        Some(key::Named::Escape) => return publish(shell, Event::Escape),
+                        Some(key::Named::Escape) if !modifiers.shift() => {
+                            return publish(shell, Event::Escape);
+                        }
                         _ => {}
                     }
                 }
@@ -1425,7 +1427,9 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Field<'_, M> {
                             return publish(shell, Event::Send);
                         }
                     }
-                    (Some(key::Named::Escape), _) => return publish(shell, Event::Escape),
+                    (Some(key::Named::Escape), _) if !modifiers.shift() => {
+                        return publish(shell, Event::Escape);
+                    }
                     (Some(key::Named::Tab), _) if self.tabs => {
                         return publish(shell, Event::Tab(modifiers.shift()));
                     }

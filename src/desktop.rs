@@ -141,8 +141,13 @@ impl yapfast_iced::Tray for Tray {
         self.0.available()
     }
 
-    fn show(&self, unread: bool, call: bool) {
-        self.0.show(crate::tray::Shown { unread, call });
+    fn show(&self, unread: bool, call: bool, muted: bool, deafened: bool) {
+        self.0.show(crate::tray::Shown {
+            unread,
+            call,
+            muted,
+            deafened,
+        });
     }
 
     fn set_icon(&self, root: &Path, source: IconTarget, choice: &IconChoice) {
@@ -187,6 +192,8 @@ impl yapfast_iced::Desktop for Shell {
         let chosen = Arc::new(move |choice| {
             tell(Heard::Tray(match choice {
                 crate::tray::Choice::Open => TrayChoice::Open,
+                crate::tray::Choice::Mute => TrayChoice::Mute,
+                crate::tray::Choice::Deafen => TrayChoice::Deafen,
                 crate::tray::Choice::Disconnect => TrayChoice::Disconnect,
                 crate::tray::Choice::CheckForUpdates => TrayChoice::CheckForUpdates,
                 crate::tray::Choice::Restart => TrayChoice::Restart,

@@ -1362,3 +1362,29 @@ fn everyone_in_a_call_of_nine_shows_by_name_over_the_controls() {
         }
     }
 }
+
+#[test]
+fn mute_stream_event_toggles_and_persists_stream_mute() {
+    let (mut app, _folder, _) = in_call();
+    let bob = "iced-call-stream-mute".to_owned();
+    assert!(!yapfast_core::volume::stream_muted(&bob));
+    let _ = crate::call::update(&mut app, Event::MuteStream(bob.clone()));
+    assert!(yapfast_core::volume::stream_muted(&bob));
+    assert!(app.layout.voice.stream_muted_people.contains(&bob));
+    let _ = crate::call::update(&mut app, Event::MuteStream(bob.clone()));
+    assert!(!yapfast_core::volume::stream_muted(&bob));
+    assert!(!app.layout.voice.stream_muted_people.contains(&bob));
+}
+
+#[test]
+fn disable_video_event_toggles_and_persists_disabled_cam() {
+    let (mut app, _folder, _) = in_call();
+    let bob = "iced-call-disable-cam".to_owned();
+    assert!(!yapfast_core::volume::video_disabled(&bob));
+    let _ = crate::call::update(&mut app, Event::DisableVideo(bob.clone()));
+    assert!(yapfast_core::volume::video_disabled(&bob));
+    assert!(app.layout.voice.video_disabled_people.contains(&bob));
+    let _ = crate::call::update(&mut app, Event::DisableVideo(bob.clone()));
+    assert!(!yapfast_core::volume::video_disabled(&bob));
+    assert!(!app.layout.voice.video_disabled_people.contains(&bob));
+}

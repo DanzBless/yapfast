@@ -227,7 +227,10 @@ pub fn place_videos(app: &mut App) {
             continue;
         };
         let in_corner = corner == Pip::Camera(index);
-        let at = if in_corner {
+        let disabled = !person.local && yapfast_core::volume::video_disabled(&person.id);
+        let at = if disabled {
+            None
+        } else if in_corner {
             Some(corner_pixels)
         } else {
             shown
@@ -235,7 +238,7 @@ pub fn place_videos(app: &mut App) {
                 .flatten()
         };
         feed.show_at(at);
-        feed.show_large(shown && !in_corner && focused == Some(place));
+        feed.show_large(shown && !disabled && !in_corner && focused == Some(place));
         if at.is_some() {
             sources.feeds.push((person.id.clone(), feed.clone()));
         }
@@ -657,6 +660,7 @@ fn stage_tile(
             .and_then(|watching| stream_viewers(app, &watching.viewers, Some(&watching.user)))
     };
     let mut stop = None;
+    let mut watched_user = None;
     let mut viewers = None;
     let mut on_press = Message::Call(Event::Focus(Some(place)));
     let mut right = None;
@@ -684,6 +688,7 @@ fn stage_tile(
             right = Some(person.id.clone());
             let content = if watched {
                 viewers = watch_viewers();
+                watched_user = Some(person.id.clone());
                 stop = Some("Stop watching");
                 frame(app, &format!("stream:{}", person.id), corners)
                     .unwrap_or_else(|| tile::note(app.look(), None, watch_status(app)))
@@ -708,19 +713,26 @@ fn stage_tile(
         Slot::Person(index) => {
             let person = &voice.participants[index];
             right = Some(person.id.clone());
-            // Someone who shares without a camera shows the stream in
-            // their tile, once it's watched; until then a click watches
-            // it.
-            let streams_here = person.streaming && !person.local && person.video.is_none();
+            // Someone who shares without an active shown camera displays the
+            // stream in their tile once watched; until then a click watches it.
+            let has_cam = person.video.is_some();
+            let cam_disabled = !person.local && yapfast_core::volume::video_disabled(&person.id);
+            let show_cam = has_cam && !cam_disabled;
+            let streams_here = person.streaming && !person.local && !show_cam;
             let watched = streams_here && watch_user == Some(person.id.as_str());
-            let filmed = person
-                .video
-                .as_ref()
-                .and_then(|_| frame(app, &person.id, corners));
+            let filmed = if show_cam {
+                person
+                    .video
+                    .as_ref()
+                    .and_then(|_| frame(app, &person.id, corners))
+            } else {
+                None
+            };
             let (content, ground) = if let Some(filmed) = filmed {
                 (filmed, Color::BLACK)
             } else if watched {
                 viewers = watch_viewers();
+                watched_user = Some(person.id.clone());
                 stop = Some("Stop watching");
                 let content = frame(app, &format!("stream:{}", person.id), corners)
                     .unwrap_or_else(|| tile::note(app.look(), None, watch_status(app)));
@@ -781,6 +793,19 @@ fn stage_tile(
             if person.local && voice.camera_phase == voice::CameraPhase::Starting {
                 tile = tile.top_left(tile::pill("Starting camera...", GLASS, Color::WHITE));
             }
+            if has_cam && !person.local && (pointed || large || cam_disabled) {
+                let (icon, label) = if cam_disabled {
+                    (Icon::VideoOff, "Enable video")
+                } else {
+                    (Icon::Video, "Disable video")
+                };
+                tile = tile.top_right(tile::glass_button(
+                    app.look(),
+                    icon,
+                    label,
+                    Message::Call(Event::DisableVideo(person.id.clone())),
+                ));
+            }
             if streams_here && !watched && size.height < 200.0 {
                 // A small tile keeps its picture where its neighbours' are:
                 // Watch stream goes on the chip's line, opposite it, or as
@@ -811,6 +836,22 @@ fn stage_tile(
     }
     if let Some(viewers) = viewers {
         tile = tile.top_right(viewers);
+    }
+    if let Some(user) = watched_user {
+        let muted = yapfast_core::volume::stream_muted(&user);
+        if muted || pointed || large {
+            let (icon, label) = if muted {
+                (Icon::VolumeOff, "Unmute stream")
+            } else {
+                (Icon::Volume, "Mute stream")
+            };
+            tile = tile.top_right(tile::glass_button(
+                app.look(),
+                icon,
+                label,
+                Message::Call(Event::MuteStream(user)),
+            ));
+        }
     }
     // The stream's stop shows on the large tile, and on another while
     // the pointer is on it.

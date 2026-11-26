@@ -32,7 +32,7 @@ impl Tray for Kept {
         self.available
     }
 
-    fn show(&self, unread: bool, _call: bool) {
+    fn show(&self, unread: bool, _call: bool, _muted: bool, _deafened: bool) {
         self.shown.lock().expect("shown").push(unread);
     }
 }
@@ -1157,4 +1157,34 @@ fn under_the_desktops_title_bar_discords_bar_stays_without_moving_the_window() {
     app.shell.bar_under_frame = false;
     window_bar::fit_window(&mut app);
     assert_eq!(app.window.height, frame.height);
+}
+
+#[test]
+fn title_bar_always_on_top_and_quick_switcher_toggle_state() {
+    let (mut app, _folder) = preview();
+    assert!(!app.shell.always_on_top);
+    let _ = app.update(Message::Bar(window_bar::Event::AlwaysOnTop));
+    assert!(app.shell.always_on_top);
+    let _ = app.update(Message::Bar(window_bar::Event::AlwaysOnTop));
+    assert!(!app.shell.always_on_top);
+
+    assert!(app.client.state().switcher.is_none());
+    let _ = app.update(Message::Bar(window_bar::Event::QuickSwitcher));
+    assert!(app.client.state().switcher.is_some());
+    let _ = app.update(Message::Bar(window_bar::Event::QuickSwitcher));
+    assert!(app.client.state().switcher.is_none());
+}
+
+#[test]
+fn tray_mute_and_deafen_toggle_call_join_preferences() {
+    let (mut app, _folder) = preview();
+    with_tray(&mut app, true);
+    assert!(app.layout.unmute_on_join.unwrap_or(true));
+    assert!(!app.layout.deafen_on_join);
+
+    heard(&mut app, Heard::Tray(TrayChoice::Mute));
+    assert!(!app.layout.unmute_on_join.unwrap_or(true));
+
+    heard(&mut app, Heard::Tray(TrayChoice::Deafen));
+    assert!(app.layout.deafen_on_join);
 }

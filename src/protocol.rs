@@ -206,7 +206,8 @@ mod windows {
     /// with or without `--open-link`, as earlier builds registered it.
     fn is_ours(command: &str) -> bool {
         let command = command.to_ascii_lowercase();
-        command.contains("yapfast.exe") && command.contains("%1")
+        (command.contains("discordrust.exe") || command.contains("yapfast.exe"))
+            && command.contains("%1")
     }
 
     pub(crate) fn set_string(key: &str, name: Option<&str>, value: &str) -> io::Result<()> {

@@ -53,6 +53,10 @@ pub struct Stage<'a> {
     pub sharing: bool,
 }
 
+fn shows_video(person: &Participant) -> bool {
+    person.video.is_some() && (person.local || !yapfast_core::volume::video_disabled(&person.id))
+}
+
 impl<'a> Stage<'a> {
     pub fn of(voice: &'a voice::State) -> Self {
         Self {
@@ -71,7 +75,7 @@ impl<'a> Stage<'a> {
         self.participants
             .iter()
             .enumerate()
-            .filter(|(_, person)| person.streaming && person.video.is_some() && !person.local)
+            .filter(|(_, person)| person.streaming && shows_video(person) && !person.local)
             .map(|(index, _)| index)
     }
 
@@ -124,7 +128,7 @@ impl<'a> Stage<'a> {
         }
         let person = self.participants.get(slot - before)?;
         let id = person.id.clone();
-        Some(if person.video.is_some() || !person.streaming {
+        Some(if shows_video(person) || !person.streaming {
             Focus::Person(id)
         } else if person.local {
             if self.sharing {
@@ -145,7 +149,7 @@ impl<'a> Stage<'a> {
             Some(Focus::Stream(id)) if watching == Some(id.as_str()) => return Pip::Watched,
             Some(Focus::Person(id)) => {
                 if let Some(person) = self.index(id)
-                    && self.participants[person].video.is_some()
+                    && shows_video(&self.participants[person])
                 {
                     return Pip::Camera(person);
                 }
@@ -159,7 +163,7 @@ impl<'a> Stage<'a> {
         } else {
             self.participants
                 .iter()
-                .position(|person| !person.local && person.video.is_some())
+                .position(|person| !person.local && shows_video(person))
                 .map_or(Pip::None, Pip::Camera)
         }
     }

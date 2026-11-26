@@ -167,6 +167,10 @@ pub enum Event {
     /// Someone's voice or stream volume in their menu, and whether it's the
     /// drag's last.
     Volume(bool, u32, bool),
+    /// Toggle local mute on a watched stream's audio.
+    MuteStream(String),
+    /// Toggle disabling someone else's camera feed locally.
+    DisableVideo(String),
     /// Someone in a call right clicked, by the call's room and their id,
     /// where in the window.
     Person(String, String, Point),
@@ -303,6 +307,14 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
         Event::Favorite(sound, on) => Action::Voice(Command::FavoriteSound(sound, on)),
         Event::Volume(stream, value, done) => {
             crate::call::popups::person::person_volume(app, stream, value, done);
+            return Task::none();
+        }
+        Event::MuteStream(user) => {
+            crate::call::popups::person::toggle_stream_mute(app, &user);
+            return Task::none();
+        }
+        Event::DisableVideo(user) => {
+            crate::call::popups::person::toggle_video_disabled(app, &user);
             return Task::none();
         }
         Event::Person(room, user, at) => {

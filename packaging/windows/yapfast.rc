@@ -1,3 +1,25 @@
-// Yapfast's icon, which Explorer shows for yapfast.exe and its shortcuts, and the
-// window loads by its number (src/icon.rs). scripts/make-windows-icon draws it.
 1 ICON "yapfast.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,4,1,0
+PRODUCTVERSION 0,4,1,0
+FILEOS 0x40004
+FILETYPE 0x1
+{
+  BLOCK "StringFileInfo"
+  {
+    BLOCK "040904B0"
+    {
+      VALUE "FileDescription", "Discord Rust"
+      VALUE "ProductName", "Discord Rust"
+      VALUE "ProductVersion", "0.4.1"
+      VALUE "FileVersion", "0.4.1"
+      VALUE "InternalName", "DiscordRust"
+      VALUE "OriginalFilename", "DiscordRust.exe"
+    }
+  }
+  BLOCK "VarFileInfo"
+  {
+    VALUE "Translation", 0x0409, 1200
+  }
+}

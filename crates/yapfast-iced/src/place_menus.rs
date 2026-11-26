@@ -875,6 +875,8 @@ pub fn group_of(choice: MenuChoice) -> u8 {
         MenuChoice::Apps => 10,
         MenuChoice::LocalMute
         | MenuChoice::SoundboardMute
+        | MenuChoice::StreamMute
+        | MenuChoice::DisableVideo
         | MenuChoice::SelfMute
         | MenuChoice::SelfDeafen => 8,
         MenuChoice::ServerMute
@@ -941,6 +943,8 @@ pub fn icon(choice: MenuChoice) -> Icon {
         C::TransferOwnership => Icon::Crown,
         C::LocalMute | C::SelfMute | C::ServerMute => Icon::MicOff,
         C::SoundboardMute => Icon::Soundboard,
+        C::StreamMute => Icon::VolumeOff,
+        C::DisableVideo => Icon::VideoOff,
         C::SelfDeafen | C::ServerDeafen => Icon::HeadphoneOff,
         C::MoveTo => Icon::Forward,
         C::Disconnect => Icon::PhoneOff,
@@ -992,6 +996,8 @@ pub fn label(choice: MenuChoice) -> &'static str {
         MenuChoice::TransferOwnership => "Transfer Ownership",
         MenuChoice::LocalMute | MenuChoice::SelfMute => "Mute",
         MenuChoice::SoundboardMute => "Mute Soundboard",
+        MenuChoice::StreamMute => "Mute stream",
+        MenuChoice::DisableVideo => "Disable video",
         MenuChoice::SelfDeafen => "Deafen",
         MenuChoice::MoveTo => "Move to",
         MenuChoice::ServerMute => "Server mute",

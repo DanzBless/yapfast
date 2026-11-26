@@ -72,6 +72,10 @@ pub enum MenuChoice {
     /// Mute the soundboard sounds someone plays, for this account alone,
     /// as a box to tick.
     SoundboardMute,
+    /// Mute someone's screen share audio for this account alone, as a box to tick.
+    StreamMute,
+    /// Disable someone else's camera feed for this account alone, as a box to tick.
+    DisableVideo,
     /// This account's own mute and deafen in the call it's in here.
     SelfMute,
     SelfDeafen,

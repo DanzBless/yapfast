@@ -96,6 +96,8 @@ pub enum Event {
     },
     InboxScrolled(crate::sync::Scroll),
     CloseInbox,
+    QuickSwitcher,
+    AlwaysOnTop,
     Help,
     /// The bar pressed, the pointer moved on it, the button let go.
     Press,
@@ -426,6 +428,16 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
         Event::CloseInbox => {
             app.inbox = None;
             Task::none()
+        }
+        Event::QuickSwitcher => app.switcher_event(crate::switcher::Event::Toggle),
+        Event::AlwaysOnTop => {
+            app.shell.always_on_top = !app.shell.always_on_top;
+            let level = if app.shell.always_on_top {
+                window::Level::AlwaysOnTop
+            } else {
+                window::Level::Normal
+            };
+            id.map_or_else(Task::none, |id| window::set_level(id, level))
         }
         Event::Help => {
             crate::browser::open(HELP);
@@ -832,7 +844,7 @@ pub fn window_bar(app: &App) -> Option<Element<'_, Message>> {
     let state = app.client.state();
     let settings_open = app.win.settings.is_open();
     let place = if !workspace {
-        "Yapfast".to_owned()
+        "Discord Rust".to_owned()
     } else if app.sidebar.header.server.is_none() {
         "Direct Messages".to_owned()
     } else {
@@ -893,6 +905,14 @@ pub fn window_bar(app: &App) -> Option<Element<'_, Message>> {
             row![
                 bar_button(
                     app,
+                    Icon::Search,
+                    "Quick Switcher",
+                    Some(Event::QuickSwitcher),
+                    app.client.state().switcher.is_some(),
+                    BarSize::Tool
+                ),
+                bar_button(
+                    app,
                     Icon::Inbox,
                     "Inbox",
                     Some(Event::Inbox),
@@ -905,6 +925,22 @@ pub fn window_bar(app: &App) -> Option<Element<'_, Message>> {
                     "Help",
                     Some(Event::Help),
                     false,
+                    BarSize::Tool
+                ),
+                bar_button(
+                    app,
+                    if app.shell.always_on_top {
+                        Icon::PinOff
+                    } else {
+                        Icon::Pin
+                    },
+                    if app.shell.always_on_top {
+                        "Unpin from top"
+                    } else {
+                        "Always on top"
+                    },
+                    Some(Event::AlwaysOnTop),
+                    app.shell.always_on_top,
                     BarSize::Tool
                 ),
             ]

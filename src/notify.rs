@@ -359,7 +359,7 @@ mod windows {
             std::fs::write(&icon, png).context("writing the notification icon")?;
         }
         let key = format!(r"Software\Classes\AppUserModelId\{}", crate::icon::APP_ID);
-        crate::protocol::set_string(&key, Some("DisplayName"), "Yapfast")
+        crate::protocol::set_string(&key, Some("DisplayName"), "Discord Rust")
             .context("registering Yapfast's name")?;
         let icon = icon
             .to_str()

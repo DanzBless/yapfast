@@ -233,9 +233,22 @@ impl Application {
         // In a voice channel they're in: muting them or their soundboard
         // for this account, or its own mute and deafen in the call it's in
         // there.
-        let in_voice = self.voice_person(place, user).is_some();
-        if in_voice && !me {
+        let listed_voice = self.voice_person(place, user);
+        let in_voice = listed_voice.is_some();
+        if let Some(person) = listed_voice
+            && !me
+        {
             choices.extend([MenuChoice::LocalMute, MenuChoice::SoundboardMute]);
+            if person.streaming {
+                choices.push(MenuChoice::StreamMute);
+            }
+            if state.voice.participants.iter().any(|participant| {
+                !participant.local
+                    && (participant.person == user || participant.id == user)
+                    && participant.video.is_some()
+            }) {
+                choices.push(MenuChoice::DisableVideo);
+            }
         } else if in_voice && state.voice.active() && state.voice.room.as_deref() == Some(place) {
             choices.extend([MenuChoice::SelfMute, MenuChoice::SelfDeafen]);
         }

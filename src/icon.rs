@@ -121,11 +121,10 @@ impl Artwork {
 
     #[cfg(any(target_os = "linux", windows))]
     pub fn window(&self, size: u32) -> Option<Rgba> {
-        let svg = include_str!("../packaging/icon.svg");
         match self {
-            Self::Default => rasterize(svg.as_bytes(), size),
+            Self::Default => default_brand_image().map(|image| rgba(scale(&image, size))),
             Self::Theme(theme) => {
-                let svg = svg
+                let svg = include_str!("../packaging/icon.svg")
                     .replace("#ffbf47", &format!("#{:06x}", theme.accent.rgb_part()))
                     .replace("#1d1607", &format!("#{:06x}", theme.on_accent.rgb_part()));
                 rasterize(svg.as_bytes(), size)
@@ -136,23 +135,12 @@ impl Artwork {
 
     pub fn tray(&self, size: u32, unread: bool) -> Option<Rgba> {
         let accent = match self {
-            Self::Default => 0xffbf47,
-            Self::Theme(theme) => theme.accent.rgb_part(),
-            Self::Custom(image) => {
-                let mut pixels = scale(image, size);
-                if unread {
-                    let badge = rasterize(
-                        br##"<svg xmlns="http://www.w3.org/2000/svg" width="78" height="78">
-                            <circle cx="61" cy="61" r="16" fill="#202126"/>
-                            <circle cx="61" cy="61" r="12" fill="#f0545e"/>
-                        </svg>"##,
-                        size,
-                    )?;
-                    let badge = RgbaImage::from_raw(badge.width, badge.height, badge.pixels)?;
-                    imageops::overlay(&mut pixels, &badge, 0, 0);
-                }
-                return Some(rgba(pixels));
+            Self::Default => {
+                let image = default_brand_image()?;
+                return tray_with_badge(&image, size, unread);
             }
+            Self::Theme(theme) => theme.accent.rgb_part(),
+            Self::Custom(image) => return tray_with_badge(image, size, unread),
         };
         let mut svg = include_str!("../crates/yapfast-iced-kit/icons/logo.svg").replacen(
             r##"fill="#fff" mask"##,
@@ -172,11 +160,34 @@ impl Artwork {
     }
 }
 
-fn scale(image: &RgbaImage, size: u32) -> RgbaImage {
+pub(crate) fn default_brand_image() -> Option<RgbaImage> {
+    const BRAND_PNG: &[u8] = include_bytes!("../packaging/windows/discord-rust.png");
+    image::load_from_memory_with_format(BRAND_PNG, ImageFormat::Png)
+        .ok()
+        .map(image::DynamicImage::into_rgba8)
+}
+
+fn tray_with_badge(image: &RgbaImage, size: u32, unread: bool) -> Option<Rgba> {
+    let mut pixels = scale(image, size);
+    if unread {
+        let badge = rasterize(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="78" height="78">
+                <circle cx="61" cy="61" r="16" fill="#202126"/>
+                <circle cx="61" cy="61" r="12" fill="#f0545e"/>
+            </svg>"##,
+            size,
+        )?;
+        let badge = RgbaImage::from_raw(badge.width, badge.height, badge.pixels)?;
+        imageops::overlay(&mut pixels, &badge, 0, 0);
+    }
+    Some(rgba(pixels))
+}
+
+pub(crate) fn scale(image: &RgbaImage, size: u32) -> RgbaImage {
     imageops::resize(image, size, size, imageops::FilterType::Lanczos3)
 }
 
-fn rgba(image: RgbaImage) -> Rgba {
+pub(crate) fn rgba(image: RgbaImage) -> Rgba {
     let (width, height) = image.dimensions();
     Rgba {
         width,

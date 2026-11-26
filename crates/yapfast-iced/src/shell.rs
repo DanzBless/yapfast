@@ -100,6 +100,8 @@ pub struct Shell {
     pub bar_under_frame: bool,
     /// That the GPU failed to start, until the banner is dismissed.
     pub gpu_notice: bool,
+    /// Keep the desktop window above other windows during this session.
+    pub always_on_top: bool,
 }
 
 /// Something the desktop or the window's frame did.
@@ -157,12 +159,7 @@ impl App {
         self.shell.gpu_notice = start.gpu_failed;
         self.shell.fixed_size = start.fixed_size;
         self.place_as_kept();
-        if let Some(tray) = &self.shell.tray {
-            tray.show(
-                self.desktop_unread() > 0,
-                self.client.state().voice.active(),
-            );
-        }
+        self.sync_tray(self.desktop_unread() > 0);
         // Once at start with the check on.
         if self.layout.prefs.check_for_updates {
             crate::updates::look_for_updates(self, true);
@@ -421,6 +418,10 @@ impl App {
                 self.shell.token = desktop::desktop().tray_token();
                 self.open_window()
             }
+            Heard::Tray(TrayChoice::Mute) => crate::account::update(self, crate::account::Event::Mute),
+            Heard::Tray(TrayChoice::Deafen) => {
+                crate::account::update(self, crate::account::Event::Deafen)
+            }
             Heard::Tray(TrayChoice::Disconnect) => {
                 self.client.dispatch(Action::Voice(voice::Command::Leave));
                 self.sync()
@@ -588,6 +589,9 @@ impl App {
             window::scale_factor(id).map(move |scale| Message::Shell(Event::Scaled(id, scale))),
             Self::read_monitor_scale(id),
         ];
+        if self.shell.always_on_top {
+            tasks.push(window::set_level(id, window::Level::AlwaysOnTop));
+        }
         #[cfg(windows)]
         tasks.push(self.set_native_window_icon(id));
         let maximize = self.shell.maximized.then(|| window::maximize(id, true));
@@ -764,6 +768,23 @@ impl App {
         total
     }
 
+    /// Pushes current unread, call, mute, and deafen state to the system tray.
+    pub(crate) fn sync_tray(&self, unread: bool) {
+        let Some(tray) = &self.shell.tray else {
+            return;
+        };
+        let join = (
+            self.layout.unmute_on_join.unwrap_or(true),
+            self.layout.deafen_on_join,
+        );
+        tray.show(
+            unread,
+            self.client.state().voice.active(),
+            self.account.shown_muted(join),
+            self.account.shown_deafened(join),
+        );
+    }
+
     /// After each change: the tray's icon, the alerts the core raised, and a
     /// link waiting for Discord.
     pub fn shell_sync(&mut self) -> Task<Message> {
@@ -772,9 +793,7 @@ impl App {
         } else {
             0
         };
-        if let Some(tray) = &self.shell.tray {
-            tray.show(unread > 0, self.client.state().voice.active());
-        }
+        self.sync_tray(unread > 0);
         let mut tasks = Vec::new();
         #[cfg(windows)]
         if let Some((id, shown)) = self.shell.taskbar_unread
@@ -902,9 +921,9 @@ impl App {
             .map(|room| room.mentions)
             .sum();
         match waiting {
-            0 => "Yapfast".to_owned(),
-            1..=99 => format!("({waiting}) Yapfast"),
-            _ => "(99+) Yapfast".to_owned(),
+            0 => "Discord Rust".to_owned(),
+            1..=99 => format!("({waiting}) Discord Rust"),
+            _ => "(99+) Discord Rust".to_owned(),
         }
     }
 

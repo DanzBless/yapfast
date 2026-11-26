@@ -5,7 +5,7 @@ use iced::{
     Task,
     keyboard::{Key, Modifiers, key},
 };
-use yapfast_core::application::Navigation;
+use yapfast_core::application::{Action, Navigation};
 
 use crate::{
     app::{App, Message},
@@ -26,6 +26,7 @@ pub enum Shortcut {
     CopyLink,
     JoinServer,
     CurrentCall,
+    MarkRead,
     Answer,
     StartCall,
     Server(bool),
@@ -108,6 +109,9 @@ pub fn pressed(key: &Key, physical: key::Physical, modifiers: Modifiers) -> Opti
     }
     if modifiers == ctrl && key == &Key::Named(key::Named::Enter) {
         return Some(Answer);
+    }
+    if modifiers == Modifiers::SHIFT && key == &Key::Named(key::Named::Escape) {
+        return Some(MarkRead);
     }
     if modifiers == alt {
         return match key {
@@ -197,6 +201,19 @@ pub fn update(app: &mut App, shortcut: Shortcut) -> Task<Message> {
         }
         JoinServer => crate::rail::update(app, crate::rail::Event::Join),
         CurrentCall => crate::call::update(app, crate::call::Event::OpenCall),
+        MarkRead => {
+            let state = app.client.state();
+            let place = match &state.navigation {
+                Navigation::Server(server) => Some(server.clone()),
+                _ => state.selected.clone(),
+            };
+            if let Some(place) = place {
+                app.client.dispatch(Action::MarkRead(place));
+                app.sync()
+            } else {
+                Task::none()
+            }
+        }
         Answer => {
             let room = crate::call::ringing(app.client.state())
                 .next()
@@ -279,6 +296,7 @@ pub const GROUPS: &[Group] = &[
             ),
             ("Navigate to current call", "Ctrl + Shift + Alt + V"),
             ("Toggle QuickSwitcher", "Ctrl + K"),
+            ("Mark server or conversation read", "Shift + Esc"),
             ("Create or join a server", "Ctrl + Shift + N"),
         ],
     ),
@@ -356,5 +374,17 @@ mod tests {
         assert_eq!(shortcut(&e, Status::Ignored), Some(Shortcut::Emoji));
         let p = Key::Character("p".into());
         assert_eq!(shortcut(&p, Status::Captured), Some(Shortcut::Pins));
+    }
+
+    #[test]
+    fn shift_escape_maps_to_mark_read_with_exact_shift_modifier() {
+        let esc = Key::Named(key::Named::Escape);
+        let physical = key::Physical::Code(key::Code::Escape);
+        assert_eq!(pressed(&esc, physical, Modifiers::SHIFT), Some(Shortcut::MarkRead));
+        assert_eq!(pressed(&esc, physical, Modifiers::NONE), None);
+        assert_eq!(
+            pressed(&esc, physical, Modifiers::CTRL | Modifiers::SHIFT),
+            None
+        );
     }
 }

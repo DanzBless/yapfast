@@ -102,8 +102,17 @@ pub(in crate::call) fn open_voice_menu(
         stream: slider(yapfast_core::volume::Kind::Stream),
     });
     let core = &app.client.app;
-    // In the core's order, unlike the person menu's.
-    let choices = core.voice_person_choices(&room, &person);
+    let has_video = in_call.is_some_and(|person| person.video.is_some());
+    // In the core's order, unlike the person menu's; also ensure Mute stream
+    // and Disable video are offered whenever someone else is live or filming
+    // (including DM calls).
+    let mut choices = core.voice_person_choices(&room, &person);
+    if live && !local && !choices.contains(&MenuChoice::StreamMute) {
+        choices.push(MenuChoice::StreamMute);
+    }
+    if has_video && !local && !choices.contains(&MenuChoice::DisableVideo) {
+        choices.push(MenuChoice::DisableVideo);
+    }
     let developer = app.layout.developer_mode;
     let voice = &state.voice;
     let mut group = None;
@@ -116,6 +125,8 @@ pub(in crate::call) fn open_voice_menu(
             let ticked = match choice {
                 MenuChoice::LocalMute => Some(yapfast_core::volume::muted(&person)),
                 MenuChoice::SoundboardMute => Some(yapfast_core::volume::soundboard_muted(&person)),
+                MenuChoice::StreamMute => Some(yapfast_core::volume::stream_muted(&person)),
+                MenuChoice::DisableVideo => Some(yapfast_core::volume::video_disabled(&person)),
                 MenuChoice::SelfMute => Some(voice.muted),
                 MenuChoice::SelfDeafen => Some(voice.deafened),
                 MenuChoice::ServerMute => Some(server_muted),
@@ -156,6 +167,41 @@ pub(in crate::call) fn open_voice_menu(
     operation::focus(NOBODY)
 }
 
+/// Persists a user's local stream mute flag and updates `yapfast_core::volume`.
+pub(in crate::call) fn set_stream_muted(app: &mut App, user: &str, muted: bool) {
+    yapfast_core::volume::mute_stream(user, muted);
+    let people = &mut app.layout.voice.stream_muted_people;
+    if muted {
+        people.insert(user.to_owned());
+    } else {
+        people.remove(user);
+    }
+    crate::layout::store(app.client.root(), "stream_muted_people", &*people);
+}
+
+/// Toggles local stream mute for `user`.
+pub(in crate::call) fn toggle_stream_mute(app: &mut App, user: &str) {
+    set_stream_muted(app, user, !yapfast_core::volume::stream_muted(user));
+}
+
+/// Persists a user's local camera disable flag and refreshes call video feeds.
+pub(in crate::call) fn set_video_disabled(app: &mut App, user: &str, disabled: bool) {
+    yapfast_core::volume::disable_video(user, disabled);
+    let people = &mut app.layout.voice.video_disabled_people;
+    if disabled {
+        people.insert(user.to_owned());
+    } else {
+        people.remove(user);
+    }
+    crate::layout::store(app.client.root(), "video_disabled_people", &*people);
+    crate::call::stage::place_videos(app);
+}
+
+/// Toggles disabling `user`'s camera locally.
+pub(in crate::call) fn toggle_video_disabled(app: &mut App, user: &str) {
+    set_video_disabled(app, user, !yapfast_core::volume::video_disabled(user));
+}
+
 /// A row of someone's voice menu: a checkbox's new state, or what the
 /// person menu does.
 pub fn choose_voice(
@@ -193,6 +239,14 @@ pub fn choose_voice(
                 people.remove(&user);
             }
             crate::layout::store(&root, "soundboard_muted_people", &*people);
+            None
+        }
+        (MenuChoice::StreamMute, Some(muted)) => {
+            set_stream_muted(app, &user, muted);
+            None
+        }
+        (MenuChoice::DisableVideo, Some(disabled)) => {
+            set_video_disabled(app, &user, disabled);
             None
         }
         (MenuChoice::SelfMute, Some(muted)) => Some(Action::Voice(Command::Mute(muted))),

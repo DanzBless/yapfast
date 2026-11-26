@@ -33,6 +33,8 @@ pub fn take_activation_token() -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
     Open,
+    Mute,
+    Deafen,
     Disconnect,
     CheckForUpdates,
     Restart,
@@ -48,6 +50,10 @@ pub struct Shown {
     pub unread: bool,
     /// In a call: the menu offers Disconnect.
     pub call: bool,
+    /// Microphone is muted (or join muted).
+    pub muted: bool,
+    /// Audio is deafened (or join deafened).
+    pub deafened: bool,
 }
 
 /// Where the tray's choices go. It runs off the window's event loop, so it
@@ -89,14 +95,11 @@ impl Tray {
     }
 }
 
-/// Yapfast's logo with the Windows taskbar count cut into its corner.
+/// Discord Rust's logo with the Windows taskbar count overlaid in its corner.
 #[cfg(windows)]
 pub(crate) fn taskbar_badge(size: u32, count: u8) -> Option<crate::icon::Rgba> {
-    let svg = include_str!("../crates/yapfast-iced-kit/icons/logo.svg").replacen(
-        r##"fill="#fff" mask"##,
-        r##"fill="#ffbf47" mask"##,
-        1,
-    );
+    let base = crate::icon::default_brand_image()?;
+    let mut base = crate::icon::scale(&base, size);
     // Stroked digits stay readable at small sizes and need no font.
     const DIGITS: [&str; 9] = [
         "M2 4L7 0V16M3 16H11",
@@ -115,13 +118,17 @@ pub(crate) fn taskbar_badge(size: u32, count: u8) -> Option<crate::icon::Rgba> {
     } else {
         (57, 66.5, "")
     };
-    let badge = format!(
-        r#"<rect x="{left}" y="12" width="{}" height="31" rx="15.5""#,
-        90 - left
+    let width = 90 - left;
+    let overlay_svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="12 12 78 78">
+            <rect x="{left}" y="12" width="{width}" height="31" rx="15.5" fill="#d12c43" stroke="#000" stroke-width="4"/>
+            <path transform="translate({x} 18) scale(1.18)" d="{digit}{plus}" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>"##
     );
-    let svg = svg.replacen("</mask>", &format!(r##"{badge} stroke="#000" stroke-width="6"/></mask>"##), 1)
-        .replacen("</svg>", &format!(r##"{badge} fill="#d12c43"/><path transform="translate({x} 18) scale(1.18)" d="{digit}{plus}" fill="none" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##), 1);
-    crate::icon::rasterize(svg.as_bytes(), size)
+    let badge = crate::icon::rasterize(overlay_svg.as_bytes(), size)?;
+    let badge = image::RgbaImage::from_raw(badge.width, badge.height, badge.pixels)?;
+    image::imageops::overlay(&mut base, &badge, 0, 0);
+    Some(crate::icon::rgba(base))
 }
 
 #[cfg(target_os = "linux")]
@@ -266,7 +273,7 @@ mod linux {
         }
 
         fn title(&self) -> String {
-            "Yapfast".into()
+            "Discord Rust".into()
         }
 
         fn category(&self) -> ksni::Category {
@@ -279,7 +286,7 @@ mod linux {
 
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip {
-                title: "Yapfast".into(),
+                title: "Discord Rust".into(),
                 description: if self.shown.unread {
                     "Unread messages".into()
                 } else {
@@ -302,13 +309,28 @@ mod linux {
                 }
                 .into()
             };
-            let mut menu = vec![item("Open Yapfast", Choice::Open)];
+            let mut menu = vec![
+                item("Open Discord Rust", Choice::Open),
+                MenuItem::Separator,
+                item(
+                    if self.shown.muted { "Unmute" } else { "Mute" },
+                    Choice::Mute,
+                ),
+                item(
+                    if self.shown.deafened {
+                        "Undeafen"
+                    } else {
+                        "Deafen"
+                    },
+                    Choice::Deafen,
+                ),
+            ];
             if self.shown.call {
                 menu.push(item("Disconnect", Choice::Disconnect));
             }
             menu.push(MenuItem::Separator);
             menu.push(item("Check for updates", Choice::CheckForUpdates));
-            menu.push(item("Restart Yapfast", Choice::Restart));
+            menu.push(item("Restart Discord Rust", Choice::Restart));
             menu.push(MenuItem::Separator);
             menu.push(item("Quit", Choice::Quit));
             menu
@@ -366,10 +388,14 @@ mod windows {
     const NIN_SELECT: u32 = WM_USER;
     const NIN_KEYSELECT: u32 = WM_USER + 1;
     const OPEN: usize = 1;
-    const DISCONNECT: usize = 2;
-    const CHECK_FOR_UPDATES: usize = 3;
-    const RESTART: usize = 4;
-    const QUIT: usize = 5;
+    const MUTE: usize = 2;
+    const DEAFEN: usize = 3;
+    const DISCONNECT: usize = 4;
+    const CHECK_FOR_UPDATES: usize = 5;
+    const RESTART: usize = 6;
+    const QUIT: usize = 7;
+
+    const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 
     thread_local! {
         /// What the hidden window's procedure needs: the tray runs on the UI
@@ -382,6 +408,8 @@ mod windows {
         data: NOTIFYICONDATAW,
         /// The notification area shows it.
         added: bool,
+        /// When to next retry `NIM_ADD` if the shell wasn't ready at start.
+        retry_at: Option<std::time::Instant>,
         /// Without the unread dot, and with it.
         icons: [NativeIcon; 2],
         shown: Shown,
@@ -412,7 +440,7 @@ mod windows {
                 let window = CreateWindowExW(
                     0,
                     w!("YapfastTray"),
-                    w!("Open Yapfast"),
+                    w!("Open Discord Rust"),
                     WS_OVERLAPPED,
                     0,
                     0,
@@ -437,16 +465,17 @@ mod windows {
                     hIcon: icons[0].0,
                     ..std::mem::zeroed()
                 };
-                for (place, unit) in data.szTip.iter_mut().zip("Yapfast".encode_utf16()) {
+                for (place, unit) in data.szTip.iter_mut().zip("Discord Rust".encode_utf16()) {
                     *place = unit;
                 }
                 let added = notify(NIM_ADD, &data);
                 if !added {
-                    tracing::info!("no notification area; closing the window quits Yapfast");
+                    tracing::info!("no notification area; closing the window quits Discord Rust");
                 }
                 ICON.set(Some(Icon {
                     data,
                     added,
+                    retry_at: (!added).then(|| std::time::Instant::now() + RETRY_INTERVAL),
                     icons,
                     shown: Shown::default(),
                     chosen,
@@ -455,19 +484,63 @@ mod windows {
             }
         }
 
+        /// Retries registering the tray icon if Explorer's notification area
+        /// wasn't ready at startup or vanished transiently. Must be called outside
+        /// an `ICON` borrow because `Shell_NotifyIconW` can re-enter the proc.
+        fn ensure_added() -> bool {
+            let candidate = ICON.with_borrow_mut(|icon| {
+                let icon = icon.as_mut()?;
+                if icon.added {
+                    return None;
+                }
+                let now = std::time::Instant::now();
+                if icon.retry_at.is_some_and(|at| now < at) {
+                    return None;
+                }
+                icon.retry_at = Some(now + RETRY_INTERVAL);
+                Some(icon.data)
+            });
+            let Some(data) = candidate else {
+                return ICON.with_borrow(|icon| icon.as_ref().is_some_and(|icon| icon.added));
+            };
+            let added = notify(NIM_ADD, &data);
+            if added {
+                tracing::info!("tray icon registered");
+                ICON.with_borrow_mut(|icon| {
+                    if let Some(icon) = icon {
+                        icon.added = true;
+                        icon.retry_at = None;
+                    }
+                });
+            }
+            added
+        }
+
         pub fn available(&self) -> bool {
-            ICON.with_borrow(|icon| icon.as_ref().is_some_and(|icon| icon.added))
+            Self::ensure_added()
         }
 
         pub fn show(&self, shown: Shown) {
-            let data = ICON.with_borrow_mut(|icon| {
+            let was_added = ICON.with_borrow(|icon| icon.as_ref().is_some_and(|icon| icon.added));
+            let update = ICON.with_borrow_mut(|icon| {
                 let icon = icon.as_mut()?;
                 icon.shown = shown;
                 icon.data.hIcon = icon.icons[usize::from(shown.unread)].0;
-                Some(icon.data)
+                Some((icon.data, icon.added))
             });
-            if let Some(data) = data {
-                notify(NIM_MODIFY, &data);
+            if let Some((data, added)) = update {
+                if added {
+                    if !notify(NIM_MODIFY, &data) {
+                        ICON.with_borrow_mut(|icon| {
+                            if let Some(icon) = icon {
+                                icon.added = false;
+                                icon.retry_at = Some(std::time::Instant::now());
+                            }
+                        });
+                    }
+                } else if Self::ensure_added() && !was_added {
+                    choose(Choice::Available);
+                }
             }
         }
 
@@ -555,7 +628,7 @@ mod windows {
 
     /// The icon's menu, at the pointer.
     fn menu(window: HWND) {
-        let call = ICON.with_borrow(|icon| icon.as_ref().is_some_and(|icon| icon.shown.call));
+        let shown = ICON.with_borrow(|icon| icon.as_ref().map(|icon| icon.shown).unwrap_or_default());
         // SAFETY: the menu is made, shown and destroyed here, for a window of
         // this thread.
         let picked = unsafe {
@@ -572,13 +645,34 @@ mod windows {
                     ..std::mem::zeroed()
                 },
             );
-            AppendMenuW(menu, MF_STRING, OPEN, w!("Open Yapfast"));
-            if call {
+            AppendMenuW(menu, MF_STRING, OPEN, w!("Open Discord Rust"));
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                MUTE,
+                if shown.muted {
+                    w!("Unmute")
+                } else {
+                    w!("Mute")
+                },
+            );
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                DEAFEN,
+                if shown.deafened {
+                    w!("Undeafen")
+                } else {
+                    w!("Deafen")
+                },
+            );
+            if shown.call {
                 AppendMenuW(menu, MF_STRING, DISCONNECT, w!("Disconnect"));
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, CHECK_FOR_UPDATES, w!("Check for updates"));
-            AppendMenuW(menu, MF_STRING, RESTART, w!("Restart Yapfast"));
+            AppendMenuW(menu, MF_STRING, RESTART, w!("Restart Discord Rust"));
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             AppendMenuW(menu, MF_STRING, QUIT, w!("Quit"));
             SetMenuDefaultItem(menu, OPEN as u32, 0);
@@ -601,6 +695,8 @@ mod windows {
         };
         match picked {
             OPEN => choose(Choice::Open),
+            MUTE => choose(Choice::Mute),
+            DEAFEN => choose(Choice::Deafen),
             DISCONNECT => choose(Choice::Disconnect),
             CHECK_FOR_UPDATES => choose(Choice::CheckForUpdates),
             RESTART => choose(Choice::Restart),
@@ -634,11 +730,12 @@ mod none {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_logo_is_marigold_and_unread_adds_a_red_dot() {
+    fn the_logo_is_discord_black_and_unread_adds_a_red_dot() {
         let plain = super::Artwork::Default.tray(32, false).unwrap();
         let unread = super::Artwork::Default.tray(32, true).unwrap();
         assert_eq!((plain.width, plain.height), (32, 32));
-        let marigold = |pixel: &[u8]| pixel == [0xff, 0xbf, 0x47, 255];
+        let black = |pixel: &[u8]| pixel == [0x00, 0x00, 0x00, 255];
+        let white = |pixel: &[u8]| pixel == [0xff, 0xff, 0xff, 255];
         let red = |pixel: &[u8]| pixel == [0xf0, 0x54, 0x5e, 255];
         assert!(
             plain
@@ -646,7 +743,15 @@ mod tests {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .any(|pixel| marigold(pixel))
+                .any(|pixel| black(pixel))
+        );
+        assert!(
+            plain
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| white(pixel))
         );
         assert!(
             !plain
@@ -662,7 +767,7 @@ mod tests {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .any(|pixel| marigold(pixel))
+                .any(|pixel| black(pixel))
         );
         // The dot is in the bottom-right corner.
         let corner = (24 * 32 + 24) * 4;

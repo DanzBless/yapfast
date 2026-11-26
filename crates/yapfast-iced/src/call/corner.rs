@@ -8,7 +8,7 @@
 
 use iced::{
     Alignment, Background, Color, Element, Length, Padding, Point, Rectangle, Size, gradient,
-    widget::{Space, column, container, mouse_area, pin, stack, text},
+    widget::{Space, column, container, mouse_area, pin, row, stack, text},
 };
 use yapfast_core::voice::SharePhase;
 
@@ -169,15 +169,30 @@ pub fn corner_view(app: &App) -> Option<Element<'_, Message>> {
     let size = corner_size(app);
     let pip = crate::call::stage::corner(app);
     let voice = &app.client.state().voice;
-    let (title, status, key, live, stop, viewers) = match pip {
+    let (title, status, key, live, extra, stop, viewers) = match pip {
         Pip::None => return None,
         Pip::Watched => {
             let watching = voice.watching.as_ref()?;
+            let muted = yapfast_core::volume::stream_muted(&watching.user);
+            let mute_btn = if muted {
+                (
+                    Icon::VolumeOff,
+                    "Unmute stream",
+                    Event::MuteStream(watching.user.clone()),
+                )
+            } else {
+                (
+                    Icon::Volume,
+                    "Mute stream",
+                    Event::MuteStream(watching.user.clone()),
+                )
+            };
             (
                 format!("{}'s screen", watching.name),
                 crate::call::stage::watch_status(app),
                 format!("stream:{}", watching.user),
                 false,
+                Some(mute_btn),
                 Some((Icon::X, "Stop watching", Event::StopWatching)),
                 crate::call::stage::stream_viewers(app, &watching.viewers, Some(&watching.user)),
             )
@@ -189,6 +204,7 @@ pub fn corner_view(app: &App) -> Option<Element<'_, Message>> {
                 share_status(voice).to_owned(),
                 OWN_SCREEN.to_owned(),
                 sharing.phase == SharePhase::Live,
+                None,
                 Some((Icon::ScreenShareOff, "Stop sharing", Event::StopSharing)),
                 crate::call::stage::stream_viewers(app, &sharing.viewers, None),
             )
@@ -200,6 +216,7 @@ pub fn corner_view(app: &App) -> Option<Element<'_, Message>> {
                 String::new(),
                 person.id.clone(),
                 false,
+                None,
                 None,
                 None,
             )
@@ -260,19 +277,21 @@ pub fn corner_view(app: &App) -> Option<Element<'_, Message>> {
         .y(size.height - 34.0)
     ];
     over = over.width(size.width).height(size.height);
-    if let Some((icon, label, event)) = stop {
+    let controls: Vec<Element<'_, Message>> = [extra, stop]
+        .into_iter()
+        .flatten()
+        .map(|(icon, label, event)| {
+            tile::glass_button(app.look(), icon, label, Message::Call(event))
+        })
+        .collect();
+    if !controls.is_empty() {
         over = over.push(
-            container(tile::glass_button(
-                app.look(),
-                icon,
-                label,
-                Message::Call(event),
-            ))
-            .padding(8)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .align_y(Alignment::End),
+            container(row(controls).spacing(4))
+                .padding(8)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .align_y(Alignment::End),
         );
     }
     let dragging = app.call.drag.is_some() || app.call.resize.is_some();
