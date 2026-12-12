@@ -342,6 +342,7 @@ async fn connection(
                 }
             }
             Err(error) => {
+                tracing::warn!(%error, "Discord RPC SET_ACTIVITY rejected");
                 send(
                     &mut output,
                     json!({"cmd":cmd,"nonce":nonce,"evt":"ERROR",
@@ -449,6 +450,41 @@ fn remember_images(images: &mut Assets, new: Assets, pictures: &Value) {
 
 fn web_address(text: &str, longest: usize) -> bool {
     text.len() <= longest && (text.starts_with("https://") || text.starts_with("http://"))
+}
+
+/// A Rich Presence button URL: web addresses (`http://`, `https://`) or safe
+/// app/game deep links (`roblox://`, `steam://`, etc.) used by Fishstrap,
+/// Bloxstrap, and other game RPC clients.
+fn button_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > 512 || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if rest.is_empty() || scheme.is_empty() || scheme.len() > 32 {
+        return false;
+    }
+    let mut bytes = scheme.bytes();
+    if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "file"
+            | "javascript"
+            | "data"
+            | "vbscript"
+            | "about"
+            | "blob"
+            | "view-source"
+            | "ms-msdt"
+            | "search-ms"
+            | "smb"
+            | "ldap"
+    )
 }
 
 /// The media proxy's names for image addresses, as `mp:` asset keys.
@@ -661,10 +697,7 @@ fn normalize(
                     !label.is_empty() && label.chars().count() <= 32,
                     "invalid button label"
                 );
-                ensure!(
-                    url.len() <= 512 && (url.starts_with("https://") || url.starts_with("http://")),
-                    "invalid button URL"
-                );
+                ensure!(button_url(url), "invalid button URL");
                 labels.push(label);
                 urls.push(url);
             }
@@ -882,7 +915,8 @@ mod tests {
                     "small_text": "Playing as PlayerOne"
                 },
                 "buttons": [
-                    {"label": "See game page", "url": "https://www.roblox.com/games/2753915549"}
+                    {"label": "See game page", "url": "https://www.roblox.com/games/2753915549"},
+                    {"label": "Join server", "url": "roblox://experiences/start?placeId=73956553001240&gameInstanceId=974f75aa-0d1c-451b-a055-2954da741fb4"}
                 ]
             }),
             "1005469189907173486",
@@ -908,7 +942,11 @@ mod tests {
             "mp:external/def/https/thumbnails.roblox.com/headshot.png"
         );
         assert_eq!(shown["assets"]["small_text"], "Playing as PlayerOne");
-        assert_eq!(shown["buttons"], json!(["See game page"]));
+        assert_eq!(shown["buttons"], json!(["See game page", "Join server"]));
+        assert_eq!(
+            shown["metadata"]["button_urls"][1],
+            "roblox://experiences/start?placeId=73956553001240&gameInstanceId=974f75aa-0d1c-451b-a055-2954da741fb4"
+        );
 
         let cleared_optionals = normalize(
             &json!({
@@ -943,6 +981,7 @@ mod tests {
             json!({"timestamps":{"start":-1}}),
             json!({"assets":{"large_image":42}}),
             json!({"buttons":[{"label":"Click","url":"javascript:alert(1)"}]}),
+            json!({"buttons":[{"label":"Local","url":"file:///C:/Windows/win.ini"}]}),
         ] {
             assert!(
                 normalize(&value, "42", "Game", None, &Assets::new()).is_err(),

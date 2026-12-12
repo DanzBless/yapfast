@@ -531,10 +531,15 @@ pub fn button_urls(metadata: &Value) -> Box<[Option<Box<str>>]> {
         .collect()
 }
 
-/// `url` when it's a web address, the only kind a button opens.
+/// `url` when it's a web address or safe Roblox join link a button opens.
 fn web_address(url: Option<&str>) -> Option<Box<str>> {
     url.map(str::trim)
-        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
+        .filter(|url| {
+            !url.bytes().any(|b| b <= b' ' || b == 0x7f)
+                && (url.starts_with("https://")
+                    || url.starts_with("http://")
+                    || url.starts_with("roblox://"))
+        })
         .map(Box::from)
 }
 
