@@ -143,6 +143,8 @@ pub enum Message {
     Dialog(crate::dialogs::Event),
     /// Discord Server Discovery screen (`discover.rs`).
     Discover(crate::discover::Event),
+    /// Discord Checkpoint recap modal (`checkpoint.rs`).
+    Checkpoint(crate::checkpoint::Event),
     /// A key nothing in the window took; as the window hands it on, with
     /// where it is on the keyboard, which tells push to talk's key.
     Key(keyboard::Key, keyboard::Modifiers),

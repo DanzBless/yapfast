@@ -1980,6 +1980,17 @@ impl Discord {
             .await
     }
 
+    /// Fetches Discord's annual Checkpoint recap for the signed-in account.
+    pub async fn checkpoint(&self) -> Result<crate::checkpoint::Checkpoint> {
+        let body = self.api.checkpoint().await?;
+        Ok(crate::checkpoint::Checkpoint::parse(&body))
+    }
+
+    /// Claims the signed-in account's Discord Checkpoint collectible loot.
+    pub async fn claim_checkpoint_loot(&self) -> Result<()> {
+        self.api.claim_checkpoint_loot().await
+    }
+
     /// Creates a new Discord server and returns its guild id.
     pub async fn create_server(&self, name: &str, icon: Option<&str>) -> Result<String> {
         self.api.create_guild(name, icon).await

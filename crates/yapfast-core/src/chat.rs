@@ -2922,6 +2922,86 @@ pub struct DiscoveryPage {
     pub total: u64,
 }
 
+/// Parsed Discord Checkpoint recap for the signed-in account.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Checkpoint {
+    pub availability: String,
+    pub has_character: bool,
+    pub character_name: Option<String>,
+    pub power_level: f64,
+    pub power_percentile: Option<f64>,
+    pub voice_minutes: f64,
+    pub voice_percentile: Option<f64>,
+    pub messages_sent: u64,
+    pub messages_percentile: Option<f64>,
+    pub emojis_sent: u64,
+    pub emojis_percentile: Option<f64>,
+    pub total_days_played: u64,
+    pub total_days_played_percentile: Option<f64>,
+    pub total_games_played: u64,
+    pub total_games_played_percentile: Option<f64>,
+    pub top_games: Vec<CheckpointGame>,
+    pub top_guilds: Vec<CheckpointGuild>,
+    pub top_emojis: Vec<CheckpointEmoji>,
+    pub sidekick: Option<CheckpointSidekick>,
+    pub top_users: Vec<CheckpointFriend>,
+}
+
+impl Checkpoint {
+    pub fn has_stats(&self) -> bool {
+        self.power_level > 0.0
+            || self.voice_minutes > 0.0
+            || self.messages_sent > 0
+            || !self.top_games.is_empty()
+            || !self.top_guilds.is_empty()
+            || self.sidekick.is_some()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointGame {
+    pub id: String,
+    pub name: String,
+    pub sessions: u64,
+    pub icon: Option<String>,
+    pub cover: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CheckpointGuild {
+    pub id: String,
+    pub name: String,
+    pub icon: Option<String>,
+    pub days_interacted: Option<u64>,
+    pub days_percentile: Option<f64>,
+    pub messages_sent: Option<u64>,
+    pub voice_minutes: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointEmoji {
+    pub name: String,
+    pub id: Option<String>,
+    pub animated: bool,
+    pub picture: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointFriend {
+    pub id: String,
+    pub name: String,
+    pub username: String,
+    pub avatar: String,
+    pub tag: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CheckpointSidekick {
+    pub user: CheckpointFriend,
+    pub messages_sent: u64,
+    pub voice_minutes: f64,
+}
+
 /// What an invite to a Discord server shows before joining by it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InvitePreview {
@@ -3698,6 +3778,12 @@ pub enum DiscordCommand {
         query: String,
         offset: u32,
     },
+    /// Fetch Discord's annual Checkpoint recap (`GET /checkpoint`);
+    /// [`Event::CheckpointLoaded`] follows.
+    LoadCheckpoint,
+    /// Claim the account's Discord Checkpoint collectible loot (`POST /checkpoint/loot`);
+    /// [`Event::CheckpointLootClaimed`] follows.
+    ClaimCheckpointLoot,
     /// Read and shape an icon file chosen for a new server;
     /// [`Event::ServerCreateIconRead`] follows.
     ReadServerCreateIcon(std::path::PathBuf),
@@ -5404,6 +5490,10 @@ pub enum Event {
         offset: u32,
         result: Result<DiscoveryPage, String>,
     },
+    /// Discord Checkpoint recap from [`DiscordCommand::LoadCheckpoint`].
+    CheckpointLoaded(Result<Checkpoint, String>),
+    /// Whether [`DiscordCommand::ClaimCheckpointLoot`] succeeded.
+    CheckpointLootClaimed(Result<(), String>),
     /// The icon read by [`DiscordCommand::ReadServerCreateIcon`].
     ServerCreateIconRead(Result<PickedPicture, String>),
     /// The server id created by [`DiscordCommand::CreateServer`], or an error.

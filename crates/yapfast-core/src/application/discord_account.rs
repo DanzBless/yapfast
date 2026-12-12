@@ -1036,6 +1036,7 @@ impl Application {
         state.invite = None;
         state.join = None;
         state.discover = None;
+        state.checkpoint = Default::default();
         state.create_server = None;
         state.inline_invites.clear();
         state.oauth = None;
@@ -1128,6 +1129,7 @@ impl Application {
         self.state.username_error = None;
         self.state.call_regions = None;
         self.state.connected_apps = Default::default();
+        self.state.checkpoint = Default::default();
         self.state.discord_user = None;
         self.state.discord_friends = Arc::default();
         self.state.discord_blocked.clear();

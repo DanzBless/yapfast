@@ -617,6 +617,17 @@ pub struct DiscoverState {
     pub error: Option<String>,
 }
 
+/// State of the Discord Checkpoint recap modal.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CheckpointState {
+    pub loading: bool,
+    pub data: Option<Arc<chat::Checkpoint>>,
+    pub error: Option<String>,
+    pub claiming: bool,
+    pub claimed: bool,
+    pub claim_error: Option<String>,
+}
+
 /// Somewhere the main area shows, which the title bar's back and forward
 /// arrows return to. Settings are not one: they open over the window, as in
 /// Discord's client.
@@ -785,6 +796,8 @@ pub struct AppState {
     pub dm_screen: Option<DmScreen>,
     /// Loaded servers for Discord Server Discovery while open.
     pub discover: Option<DiscoverState>,
+    /// Loaded Discord Checkpoint recap for the active Discord account.
+    pub checkpoint: CheckpointState,
     /// Browse Channels, open in place of a server's conversation.
     pub browse: Option<BrowseChannels>,
     /// Server onboarding / membership verification flow, open in place of a
@@ -2423,6 +2436,10 @@ pub enum Action {
     DiscoverSearch,
     DiscoverMore,
     OpenDiscoveredServer(String),
+    /// Fetch Discord's annual Checkpoint recap (`GET /checkpoint`), or claim
+    /// its free collectible loot (`POST /checkpoint/loot`).
+    LoadCheckpoint,
+    ClaimCheckpointLoot,
     /// Show Browse Channels for the Discord server navigated to in place
     /// of its conversation.
     BrowseChannels,
@@ -4575,6 +4592,35 @@ impl Application {
             }
             Action::DiscoverMore => self.discover_search(true),
             Action::OpenDiscoveredServer(guild_id) => self.open_discovered_server(guild_id),
+            Action::LoadCheckpoint => {
+                if self.state.checkpoint.loading {
+                    return vec![];
+                }
+                self.state.checkpoint.loading = true;
+                self.state.checkpoint.error = None;
+                if self.state.preview {
+                    self.state.checkpoint.loading = false;
+                    return vec![];
+                }
+                vec![Effect::Backend(Command::Discord(
+                    DiscordCommand::LoadCheckpoint,
+                ))]
+            }
+            Action::ClaimCheckpointLoot => {
+                if self.state.checkpoint.claiming || self.state.checkpoint.claimed {
+                    return vec![];
+                }
+                self.state.checkpoint.claiming = true;
+                self.state.checkpoint.claim_error = None;
+                if self.state.preview {
+                    self.state.checkpoint.claiming = false;
+                    self.state.checkpoint.claimed = true;
+                    return vec![];
+                }
+                vec![Effect::Backend(Command::Discord(
+                    DiscordCommand::ClaimCheckpointLoot,
+                ))]
+            }
             Action::BrowseChannels => self.open_browse(),
             Action::BrowseFollow { room, follow } => self.browse_follow(room, follow),
             Action::LoadConnectedApps => self.load_connected_apps(),
@@ -6186,6 +6232,35 @@ impl Application {
                 offset,
                 result,
             } => self.discover_loaded(category, query, offset, result),
+            Event::CheckpointLoaded(result) => {
+                self.state.checkpoint.loading = false;
+                match result {
+                    Ok(checkpoint) => {
+                        if checkpoint.has_character {
+                            self.state.checkpoint.claimed = true;
+                        }
+                        self.state.checkpoint.data = Some(Arc::new(checkpoint));
+                        self.state.checkpoint.error = None;
+                    }
+                    Err(error) => self.state.checkpoint.error = Some(error),
+                }
+            }
+            Event::CheckpointLootClaimed(result) => {
+                self.state.checkpoint.claiming = false;
+                match result {
+                    Ok(()) => {
+                        self.state.checkpoint.claimed = true;
+                        self.state.checkpoint.claim_error = None;
+                        if !self.state.preview {
+                            self.state.checkpoint.loading = true;
+                            return vec![Effect::Backend(Command::Discord(
+                                DiscordCommand::LoadCheckpoint,
+                            ))];
+                        }
+                    }
+                    Err(error) => self.state.checkpoint.claim_error = Some(error),
+                }
+            }
             Event::ServerCreateIconRead(result) => self.server_create_icon_read(result),
             Event::ServerCreated(result) => return self.server_created(result),
             Event::VoiceRecordingProgress {

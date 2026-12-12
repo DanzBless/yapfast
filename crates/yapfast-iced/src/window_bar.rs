@@ -113,6 +113,7 @@ pub enum Event {
     /// The head's View Friend Requests.
     InboxFriendRequests,
     CloseInbox,
+    Checkpoint,
     QuickSwitcher,
     AlwaysOnTop,
     Help,
@@ -572,6 +573,7 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             app.inbox = None;
             Task::none()
         }
+        Event::Checkpoint => crate::checkpoint::update(app, crate::checkpoint::Event::Toggle),
         Event::QuickSwitcher => app.switcher_event(crate::switcher::Event::Toggle),
         Event::AlwaysOnTop => {
             app.shell.always_on_top = !app.shell.always_on_top;
@@ -1323,6 +1325,14 @@ pub fn window_bar(app: &App) -> Option<Element<'_, Message>> {
     if workspace && discord {
         right = right.push(
             row![
+                bar_button(
+                    app,
+                    Icon::Trophy,
+                    "Discord Checkpoint",
+                    Some(Event::Checkpoint),
+                    app.checkpoint.open,
+                    BarSize::Tool
+                ),
                 bar_button(
                     app,
                     Icon::Search,

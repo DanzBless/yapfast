@@ -40,6 +40,8 @@ pub enum Layer {
     LinkDialog,
     /// A server's Server Boosts dialog.
     Boosts,
+    /// The Discord Checkpoint recap modal.
+    Checkpoint,
     ServerDialog,
     /// A search's Filters dialog.
     SearchFilters,
@@ -82,7 +84,7 @@ pub enum Layer {
 }
 
 /// Every layer, in the order they take keys and Escape.
-const LAYERS: [Layer; 47] = [
+const LAYERS: [Layer; 48] = [
     Layer::Inbox,
     Layer::Mfa,
     Layer::ManageAccounts,
@@ -96,6 +98,7 @@ const LAYERS: [Layer; 47] = [
     Layer::Poll,
     Layer::LinkDialog,
     Layer::Boosts,
+    Layer::Checkpoint,
     Layer::ServerDialog,
     Layer::SearchFilters,
     Layer::StatusEditor,
@@ -187,6 +190,7 @@ impl Layer {
                 | Layer::Poll
                 | Layer::LinkDialog
                 | Layer::Boosts
+                | Layer::Checkpoint
                 | Layer::ServerDialog
                 | Layer::SearchFilters
                 | Layer::StatusEditor
@@ -298,6 +302,7 @@ impl App {
             Layer::Poll => state.poll_draft.is_some(),
             Layer::LinkDialog => crate::link_dialogs::is_open(state),
             Layer::Boosts => self.sidebar.boosts_open,
+            Layer::Checkpoint => self.checkpoint.open,
             Layer::SearchFilters => crate::search_filters::is_open(self),
             Layer::ServerDialog => crate::server_dialogs::is_open(state),
             Layer::StatusEditor => state.status_editor.is_some(),
@@ -728,6 +733,7 @@ impl App {
             #[cfg(not(feature = "plugins"))]
             Layer::PluginConsent | Layer::PluginDialog => Task::none(),
             Layer::Boosts => crate::sidebar::update(self, crate::sidebar::Event::Boosts(false)),
+            Layer::Checkpoint => crate::checkpoint::update(self, crate::checkpoint::Event::Close),
             Layer::Menu => {
                 self.win.menu = None;
                 crate::composer::refocus(self)

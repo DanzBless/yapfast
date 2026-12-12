@@ -1208,6 +1208,124 @@ pub(super) fn command(
         });
         return None;
     }
+    if let Command::Discord(DiscordCommand::LoadCheckpoint) = command {
+        let discord = match discord {
+            Ok(discord) => discord.clone(),
+            Err(why) => {
+                let _ = events.send(Event::CheckpointLoaded(Err(why.into())));
+                return None;
+            }
+        };
+        let events = events.clone();
+        tokio::spawn(async move {
+            let result = discord
+                .checkpoint()
+                .await
+                .map(|cp| crate::chat::Checkpoint {
+                    availability: cp.availability,
+                    has_character: cp.has_character,
+                    character_name: cp.character_name,
+                    power_level: cp.power_level,
+                    power_percentile: cp.power_percentile,
+                    voice_minutes: cp.voice_minutes,
+                    voice_percentile: cp.voice_percentile,
+                    messages_sent: cp.messages_sent,
+                    messages_percentile: cp.messages_percentile,
+                    emojis_sent: cp.emojis_sent,
+                    emojis_percentile: cp.emojis_percentile,
+                    total_days_played: cp.total_days_played,
+                    total_days_played_percentile: cp.total_days_played_percentile,
+                    total_games_played: cp.total_games_played,
+                    total_games_played_percentile: cp.total_games_played_percentile,
+                    top_games: cp
+                        .top_games
+                        .into_iter()
+                        .map(|game| crate::chat::CheckpointGame {
+                            id: game.id,
+                            name: game.name,
+                            sessions: game.sessions,
+                            icon: game.icon,
+                            cover: game.cover,
+                        })
+                        .collect(),
+                    top_guilds: cp
+                        .top_guilds
+                        .into_iter()
+                        .map(|guild| crate::chat::CheckpointGuild {
+                            id: guild.id,
+                            name: guild.name,
+                            icon: guild.icon,
+                            days_interacted: guild.days_interacted,
+                            days_percentile: guild.days_percentile,
+                            messages_sent: guild.messages_sent,
+                            voice_minutes: guild.voice_minutes,
+                        })
+                        .collect(),
+                    top_emojis: cp
+                        .top_emojis
+                        .into_iter()
+                        .map(|emoji| crate::chat::CheckpointEmoji {
+                            name: emoji.name,
+                            id: emoji.id,
+                            animated: emoji.animated,
+                            picture: emoji.picture,
+                        })
+                        .collect(),
+                    sidekick: cp.sidekick.map(|sidekick| crate::chat::CheckpointSidekick {
+                        user: crate::chat::CheckpointFriend {
+                            id: sidekick.user.id,
+                            name: sidekick.user.name,
+                            username: sidekick.user.username,
+                            avatar: sidekick.user.avatar,
+                            tag: sidekick.user.tag,
+                        },
+                        messages_sent: sidekick.messages_sent,
+                        voice_minutes: sidekick.voice_minutes,
+                    }),
+                    top_users: cp
+                        .top_users
+                        .into_iter()
+                        .map(|user| crate::chat::CheckpointFriend {
+                            id: user.id,
+                            name: user.name,
+                            username: user.username,
+                            avatar: user.avatar,
+                            tag: user.tag,
+                        })
+                        .collect(),
+                })
+                .map_err(|error| {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "could not load Discord Checkpoint"
+                    );
+                    format!("Could not load Discord Checkpoint: {error}")
+                });
+            let _ = events.send(Event::CheckpointLoaded(result));
+        });
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::ClaimCheckpointLoot) = command {
+        let discord = match discord {
+            Ok(discord) => discord.clone(),
+            Err(why) => {
+                let _ = events.send(Event::CheckpointLootClaimed(Err(why.into())));
+                return None;
+            }
+        };
+        let events = events.clone();
+        tokio::spawn(async move {
+            let result = discord.claim_checkpoint_loot().await.map_err(|error| {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "could not claim Discord Checkpoint loot"
+                );
+                format!("Could not claim Checkpoint decoration: {error}")
+            });
+            let _ = events.send(Event::CheckpointLootClaimed(result));
+        });
+        return None;
+    }
     if let Command::Discord(DiscordCommand::ReadServerCreateIcon(path)) = command {
         let events = events.clone();
         tokio::spawn(async move {

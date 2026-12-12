@@ -23,6 +23,7 @@ use yapfast_discord::{
 const USAGE: &str = "usage: yapfast-discord-probe <command>
   store-token              save the test account's token in the OS credential store
   whoami                   show which account the saved token belongs to
+  checkpoint               fetch Discord Checkpoint recap JSON for the active account
   servers                  list servers and their text and voice channels
   messages <channel>       print a text channel's latest messages
   join <channel> [seconds] join a voice channel, play beeps, record what others say
@@ -45,6 +46,7 @@ async fn main() -> Result<()> {
             whoami().await
         }
         Some("whoami") => whoami().await,
+        Some("checkpoint") => checkpoint().await,
         Some("servers") => servers().await,
         Some("messages") => messages(args.get(1).context(USAGE)?).await,
         Some("join") => {
@@ -71,6 +73,16 @@ async fn whoami() -> Result<()> {
         "Signed in to Discord as {name} (@{}), id {}.",
         user.username, user.id
     );
+    Ok(())
+}
+
+async fn checkpoint() -> Result<()> {
+    let api = Api::new(token::load()?)?;
+    let user = api.me().await?;
+    let name = user.global_name.as_deref().unwrap_or(&user.username);
+    eprintln!("Fetching Checkpoint for {name} (@{})...", user.username);
+    let data = api.checkpoint().await?;
+    println!("{}", serde_json::to_string_pretty(&data)?);
     Ok(())
 }
 

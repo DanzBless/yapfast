@@ -43,6 +43,7 @@ pub use crash_dialog::show_crash_dialog;
 mod call;
 use yapfast_iced_kit::canvas;
 mod channel_settings;
+mod checkpoint;
 mod client;
 mod code;
 mod commands;

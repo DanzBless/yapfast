@@ -1432,6 +1432,9 @@ impl App {
         for url in crate::reactions::pictures(self.client.state()) {
             want(Some(&url));
         }
+        for url in crate::checkpoint::pictures(self) {
+            want(Some(&url));
+        }
         #[cfg(feature = "plugins")]
         if let Some(slots) = self.client.state().plugin_slots.as_deref() {
             for url in crate::plugin_slots::cdn_pictures(slots) {

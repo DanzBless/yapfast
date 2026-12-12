@@ -767,6 +767,10 @@ impl App {
                 Layer::Boosts,
                 crate::sidebar::boosts::view(&self.sidebar, self.ctx()),
             ),
+            (
+                Layer::Checkpoint,
+                crate::checkpoint::view(&self.checkpoint, self.ctx()),
+            ),
         ] {
             if let Some(dialog) = dialog {
                 layers = layers.push(self.popup(L(layer), dialog));

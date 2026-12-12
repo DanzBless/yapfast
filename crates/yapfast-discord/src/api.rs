@@ -568,6 +568,17 @@ impl Api {
         serde_json::from_value(body).context("could not understand Discord's answer")
     }
 
+    /// Discord's annual Checkpoint recap for the signed-in account (`GET /checkpoint`).
+    pub async fn checkpoint(&self) -> Result<Value> {
+        self.json(self.request(Method::GET, "/checkpoint")).await
+    }
+
+    /// Claims the account's Discord Checkpoint collectible loot (`POST /checkpoint/loot`).
+    pub async fn claim_checkpoint_loot(&self) -> Result<()> {
+        self.empty(self.request(Method::POST, "/checkpoint/loot"))
+            .await
+    }
+
     /// Streams the games Discord detects to `file`, so no whole copy of the
     /// list sits in memory. As Discord's desktop client does, it asks the
     /// CDN, which answers without the list when `etag` is still its version.

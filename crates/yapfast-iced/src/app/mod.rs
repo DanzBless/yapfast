@@ -218,6 +218,8 @@ pub struct App {
     pub active_now_made: Option<(u64, u64)>,
     /// The Reactions window's scroll and pointer.
     pub reactions: crate::reactions::Reactions,
+    /// The Discord Checkpoint recap modal (`checkpoint.rs`).
+    pub checkpoint: crate::checkpoint::Checkpoint,
     /// The person dialog's field and tick.
     pub person: crate::person_menu::Dialog,
     /// Video: what [`video::frames`] looks at, and the newest frame of
@@ -466,6 +468,7 @@ impl App {
             active_now: Vec::new(),
             active_now_made: None,
             reactions: Default::default(),
+            checkpoint: Default::default(),
             person: Default::default(),
             video: Default::default(),
             call: Default::default(),
@@ -840,6 +843,7 @@ impl App {
             Message::Members(event) => crate::members::update(self, event),
             Message::Rail(event) => crate::rail::update(self, event),
             Message::Discover(event) => crate::discover::update(self, event),
+            Message::Checkpoint(event) => crate::checkpoint::update(self, event),
             Message::Side(event) => crate::sidebar::update(self, event),
             Message::Arrange(event) => crate::arrange::update(self, event),
             Message::Account(event) => crate::account::update(self, event),
