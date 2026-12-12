@@ -216,6 +216,24 @@ impl Activity {
             Kind::Hang => return None,
         })
     }
+    /// How much Rich Presence detail this activity carries, used to prefer a
+    /// game's Rich Presence (such as Roblox via Fishstrap/Bloxstrap) over a
+    /// bare process-detected entry sharing the same name or application id.
+    fn richness(&self) -> u8 {
+        let custom_large = self
+            .large_image
+            .as_deref()
+            .is_some_and(|url| !url.starts_with(ICON));
+        u8::from(self.details.is_some()) * 4
+            + u8::from(self.state.is_some()) * 4
+            + u8::from(self.buttons.is_some()) * 2
+            + u8::from(self.party.is_some()) * 2
+            + u8::from(custom_large) * 2
+            + u8::from(self.small_image.is_some())
+            + u8::from(self.large_text.is_some())
+            + u8::from(self.small_text.is_some())
+            + u8::from(self.display.is_some())
+    }
 }
 
 /// A Spotify song's artists as Discord lists them: its state's "; "
@@ -225,18 +243,23 @@ pub fn artists(state: &str) -> String {
 }
 
 /// The activities Discord gives cards and counts on a subline: no Hang
-/// status, and one of each application or name, the first.
+/// status, and one of each application or name, preferring the richer
+/// presence when both process detection and Rich Presence report the same
+/// game.
 pub fn shown(activities: &[Activity]) -> Vec<&Activity> {
     let mut shown: Vec<&Activity> = Vec::new();
     for activity in activities
         .iter()
         .filter(|activity| activity.kind != Kind::Hang)
     {
-        let seen = shown.iter().any(|kept| {
+        if let Some(kept) = shown.iter_mut().find(|kept| {
             (kept.application_id.is_some() && kept.application_id == activity.application_id)
-                || kept.name == activity.name
-        });
-        if !seen {
+                || kept.name.eq_ignore_ascii_case(&activity.name)
+        }) {
+            if activity.richness() > kept.richness() {
+                *kept = activity;
+            }
+        } else {
             shown.push(activity);
         }
     }
@@ -585,7 +608,7 @@ pub(crate) fn asset(application: Option<&str>, key: &str) -> Option<Box<str>> {
             })
     };
     let url = if let Some(path) = key.strip_prefix("mp:") {
-        if !plain(path, b"./%=&?:+~") {
+        if !plain(path, b"./%=&?:+~,") {
             return None;
         }
         format!("{}/{path}", ready::media())
@@ -813,6 +836,37 @@ mod tests {
         assert_eq!(
             headings,
             want.map(|heading| heading.map(str::to_owned)).to_vec()
+        );
+    }
+
+    #[test]
+    fn shown_prefers_rich_presence_over_plain_detected_duplicate() {
+        let parsed = activities(&json!([
+            {"type": 0, "name": "Roblox", "application_id": "363445589247131668"},
+            {
+                "type": 0,
+                "name": "Roblox",
+                "application_id": "1005469189907173486",
+                "details": "Blox Fruits",
+                "state": "by Gamer Robot Inc.",
+                "status_display_type": 2,
+                "assets": {
+                    "large_image": "mp:external/abc/https/tr.rbxcdn.com/icon.png",
+                    "large_text": "Blox Fruits",
+                    "small_image": "mp:external/def/https/thumbnails.roblox.com/face.png",
+                    "small_text": "Playing as PlayerOne"
+                }
+            }
+        ]));
+        let visible = shown(&parsed);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].details.as_deref(), Some("Blox Fruits"));
+        assert_eq!(visible[0].state.as_deref(), Some("by Gamer Robot Inc."));
+        assert_eq!(visible[0].short().as_deref(), Some("Blox Fruits"));
+        assert_eq!(visible[0].line().as_deref(), Some("Playing Blox Fruits"));
+        assert_eq!(
+            visible[0].small_text.as_deref(),
+            Some("Playing as PlayerOne")
         );
     }
 

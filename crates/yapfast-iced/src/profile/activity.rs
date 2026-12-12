@@ -5,7 +5,7 @@
 
 use iced::{
     Alignment, Color, Element, Length, Point, Rectangle, Size,
-    widget::{Space, button, column, container, row, stack, text},
+    widget::{Space, button, column, container, row, stack, text, tooltip},
 };
 
 use super::look::{ActivityLook, Inks, clock, timer};
@@ -139,7 +139,9 @@ fn card_view<'a>(
         body = body.push(activity_art(
             ctx,
             activity.large.as_deref(),
+            activity.large_text.as_deref(),
             activity.small.as_deref(),
+            activity.small_text.as_deref(),
             inks,
             big,
         ));
@@ -168,7 +170,19 @@ fn card_view<'a>(
     };
     lines = lines.push(title);
     for line in &activity.lines {
-        lines = lines.push(elide(line.as_str()).size(12).color(inks.ink2));
+        let shown = elide(line.as_str()).size(12).color(inks.ink2);
+        if line.chars().count() > 20 {
+            lines = lines.push(
+                tooltip(
+                    shown,
+                    activity_tip(ctx.look.theme, line.as_str()),
+                    tooltip::Position::Top,
+                )
+                .gap(4),
+            );
+        } else {
+            lines = lines.push(shown);
+        }
     }
     // The small lines, each with its icon: the party, the episode, then
     // how long it's run in the online green.
@@ -183,14 +197,24 @@ fn card_view<'a>(
     ] {
         if let Some(words) = words {
             any = true;
-            chips = chips.push(
-                row![
-                    Pic::square(small(icon, inks.ink2), 12.0),
-                    elide(words.as_str()).size(12).color(inks.ink2)
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            );
+            let chip = row![
+                Pic::square(small(icon, inks.ink2), 12.0),
+                elide(words.as_str()).size(12).color(inks.ink2)
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            if words.chars().count() > 18 {
+                chips = chips.push(
+                    tooltip(
+                        chip,
+                        activity_tip(ctx.look.theme, words.as_str()),
+                        tooltip::Position::Top,
+                    )
+                    .gap(4),
+                );
+            } else {
+                chips = chips.push(chip);
+            }
         }
     }
     // Its times move by themselves, each second: no message, no view.
@@ -283,13 +307,32 @@ fn card_view<'a>(
     card.into()
 }
 
+/// A wrapped tooltip for Rich Presence hover text (`large_text`,
+/// `small_text`, or long game details/stats).
+fn activity_tip<'a>(theme: &crate::theme::Theme, words: &'a str) -> Element<'a, Message> {
+    let body = text(words)
+        .size(12)
+        .font(MEDIUM)
+        .color(theme.token_colour("on-tooltip", theme.text));
+    crate::controls::tip_wrap(
+        theme,
+        container(body)
+            .max_width(260)
+            .padding([5, 9])
+            .style(crate::controls::tip_style(theme)),
+    )
+}
+
 /// The picture, or a plain square when there's none, with the small one
 /// on a ring of the card's ground at its lower corner, overhanging it by
-/// 4 px as Discord's does.
+/// 4 px as Discord's does. Hovering each picture reveals its Rich Presence
+/// `large_text` / `small_text` when present.
 fn activity_art<'a>(
     ctx: crate::ctx::Ctx<'a>,
     large: Option<&str>,
+    large_text: Option<&'a str>,
     small: Option<&str>,
+    small_text: Option<&'a str>,
     inks: &Inks,
     big: bool,
 ) -> Element<'a, Message> {
@@ -312,7 +355,7 @@ fn activity_art<'a>(
     } else {
         crate::style::round(radius)
     };
-    let mut pictures = stack![
+    let mut large_layers = stack![
         container(Space::new())
             .width(side)
             .height(side)
@@ -325,31 +368,49 @@ fn activity_art<'a>(
     if let Some(picture) =
         large.and_then(|large| ctx.picture(large, side as u32, side as u32, true))
     {
-        pictures = pictures.push(Pic::new(picture, Size::new(side, side)).radius(radius));
+        large_layers = large_layers.push(Pic::new(picture, Size::new(side, side)).radius(radius));
     }
+    let large_box: Element<'a, Message> = match large_text {
+        Some(tip) => tooltip(
+            container(large_layers).width(side).height(side),
+            activity_tip(ctx.look.theme, tip),
+            tooltip::Position::Top,
+        )
+        .gap(6)
+        .into(),
+        None => container(large_layers).width(side).height(side).into(),
+    };
+    let mut pictures = stack![large_box];
     let mut outer = side;
     if let Some(small) = small {
         outer = ring_at + ring;
         let ground = inks.ground;
-        pictures = pictures.push(crate::controls::placed(
-            container(Space::new())
-                .width(ring)
-                .height(ring)
-                .style(move |_| rounded(ground, ring / 2.0)),
-            ring_at,
-            ring_at,
-        ));
-        if let Some(picture) = ctx.picture(small, small_side as u32, small_side as u32, true) {
-            let inset = ring_at + 2.0;
-            pictures = pictures.push(
-                Pic::new(picture, Size::new(outer, outer))
-                    .at(Rectangle::new(
-                        Point::new(inset, inset),
-                        Size::new(small_side, small_side),
-                    ))
-                    .radius(small_side / 2.0),
-            );
-        }
+        let badge_inner: Element<'a, Message> = match ctx
+            .picture(small, small_side as u32, small_side as u32, true)
+        {
+            Some(picture) => {
+                Pic::new(picture, Size::new(small_side, small_side))
+                    .radius(small_side / 2.0)
+                    .into()
+            }
+            None => Space::new().into(),
+        };
+        let badge = container(badge_inner)
+            .width(ring)
+            .height(ring)
+            .center(ring)
+            .style(move |_| rounded(ground, ring / 2.0));
+        let badge: Element<'a, Message> = match small_text {
+            Some(tip) => tooltip(
+                badge,
+                activity_tip(ctx.look.theme, tip),
+                tooltip::Position::Bottom,
+            )
+            .gap(6)
+            .into(),
+            None => badge.into(),
+        };
+        pictures = pictures.push(crate::controls::placed(badge, ring_at, ring_at));
     }
     container(pictures).width(outer).height(outer).into()
 }

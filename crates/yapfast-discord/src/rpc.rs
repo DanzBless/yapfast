@@ -458,10 +458,9 @@ fn external_lookup(response: &Value) -> Result<Assets> {
         .context("invalid external assets")?
         .iter()
         .filter_map(|asset| {
-            Some((
-                asset["url"].as_str()?.to_owned(),
-                format!("mp:{}", asset["external_asset_path"].as_str()?),
-            ))
+            let path = asset["external_asset_path"].as_str()?;
+            let path = path.strip_prefix("mp:").unwrap_or(path);
+            Some((asset["url"].as_str()?.to_owned(), format!("mp:{path}")))
         })
         .collect())
 }
@@ -507,7 +506,9 @@ fn normalize_images(
         // As Discord's client does, an unresolved image keeps its hover text.
         if let Some(hover) = images.get(text_key).filter(|v| !v.is_null()) {
             let hover = hover.as_str().context("asset must be text")?;
-            converted.insert(text_key.into(), json!(hover));
+            if !hover.is_empty() {
+                converted.insert(text_key.into(), json!(hover));
+            }
         }
     }
     Ok((!converted.is_empty()).then_some(Value::Object(converted)))
@@ -524,7 +525,7 @@ fn normalize(
     addresses: &Assets,
 ) -> Result<Value> {
     ensure!(input.is_object(), "activity must be an object");
-    let kind = match input.get("type") {
+    let kind = match input.get("type").filter(|v| !v.is_null()) {
         None => 0,
         Some(value) => value.as_u64().context("invalid activity type")?,
     };
@@ -539,95 +540,108 @@ fn normalize(
             .context("invalid name")?,
     };
     let mut output = json!({"name":name,"type":kind,"application_id":client});
-    for key in [
-        "state",
-        "details",
-        "state_url",
-        "details_url",
-        "party",
-        "secrets",
-        "instance",
-        "status_display_type",
-    ] {
-        if let Some(value) = input.get(key).filter(|v| !v.is_null()) {
-            output[key] = value.clone();
-        }
-    }
     for key in ["state", "details"] {
-        if let Some(value) = output.get(key) {
-            ensure!(
-                value.as_str().is_some_and(|s| s.chars().count() <= 128),
-                "invalid {key}"
-            );
+        if let Some(value) = input.get(key).filter(|v| !v.is_null()) {
+            let text = value.as_str().with_context(|| format!("invalid {key}"))?;
+            ensure!(text.chars().count() <= 128, "invalid {key}");
+            if !text.is_empty() {
+                output[key] = json!(text);
+            }
         }
     }
     for key in ["state_url", "details_url"] {
-        if let Some(value) = output.get(key) {
-            ensure!(
-                value
-                    .as_str()
-                    .is_some_and(|s| s.len() <= 256
-                        && (s.starts_with("https://") || s.starts_with("http://"))),
-                "invalid {key}"
-            );
+        if let Some(value) = input.get(key).filter(|v| !v.is_null()) {
+            let text = value.as_str().with_context(|| format!("invalid {key}"))?;
+            if !text.is_empty() {
+                ensure!(
+                    text.len() <= 256
+                        && (text.starts_with("https://") || text.starts_with("http://")),
+                    "invalid {key}"
+                );
+                output[key] = json!(text);
+            }
         }
     }
-    if let Some(value) = output.get("instance") {
+    if let Some(value) = input.get("instance").filter(|v| !v.is_null()) {
         ensure!(value.is_boolean(), "instance must be a boolean");
+        output["instance"] = value.clone();
     }
-    if let Some(value) = output.get("status_display_type") {
+    if let Some(value) = input.get("status_display_type").filter(|v| !v.is_null()) {
         ensure!(
             value.as_u64().is_some_and(|n| n <= 2),
             "invalid status_display_type"
         );
+        output["status_display_type"] = value.clone();
     }
-    if let Some(party) = output.get("party") {
+    if let Some(party) = input.get("party").filter(|v| !v.is_null()) {
         ensure!(party.is_object(), "party must be an object");
-        if let Some(id) = party.get("id") {
-            ensure!(
-                id.as_str().is_some_and(|s| s.chars().count() <= 128),
-                "invalid party id"
-            );
+        let mut normalized = serde_json::Map::new();
+        if let Some(id) = party.get("id").filter(|v| !v.is_null()) {
+            let id = id.as_str().context("invalid party id")?;
+            ensure!(id.chars().count() <= 128, "invalid party id");
+            if !id.is_empty() {
+                normalized.insert("id".into(), json!(id));
+            }
         }
-        if let Some(size) = party.get("size") {
-            ensure!(
-                size.as_array().is_some_and(|s| s.len() == 2
-                    && s[0]
-                        .as_u64()
-                        .zip(s[1].as_u64())
-                        .is_some_and(|(current, max)| max > 0 && current <= max)),
-                "invalid party size"
-            );
+        if let Some(size) = party.get("size").filter(|v| !v.is_null()) {
+            let pair = size
+                .as_array()
+                .filter(|s| s.len() == 2)
+                .and_then(|s| s[0].as_u64().zip(s[1].as_u64()))
+                .context("invalid party size")?;
+            // Some SDKs (including discord-rpc-csharp used by Fishstrap/Bloxstrap)
+            // serialize an unset party size as [0, 0].
+            if pair != (0, 0) {
+                let (current, max) = pair;
+                ensure!(max > 0 && current <= max, "invalid party size");
+                normalized.insert("size".into(), json!([current, max]));
+            }
+        }
+        if !normalized.is_empty() {
+            output["party"] = Value::Object(normalized);
         }
     }
-    if let Some(secrets) = output.get("secrets") {
+    if let Some(secrets) = input.get("secrets").filter(|v| !v.is_null()) {
         ensure!(secrets.is_object(), "secrets must be an object");
+        let mut normalized = serde_json::Map::new();
         for key in ["join", "spectate", "match"] {
-            if let Some(value) = secrets.get(key) {
-                ensure!(
-                    value.as_str().is_some_and(|s| s.chars().count() <= 128),
-                    "invalid {key} secret"
-                );
+            if let Some(value) = secrets.get(key).filter(|v| !v.is_null()) {
+                let secret = value
+                    .as_str()
+                    .with_context(|| format!("invalid {key} secret"))?;
+                ensure!(secret.chars().count() <= 128, "invalid {key} secret");
+                if !secret.is_empty() {
+                    normalized.insert(key.into(), json!(secret));
+                }
             }
+        }
+        if !normalized.is_empty() {
+            output["secrets"] = Value::Object(normalized);
         }
     }
     if let Some(timestamps) = input.get("timestamps").filter(|v| !v.is_null()) {
         ensure!(timestamps.is_object(), "invalid timestamps");
-        let mut converted = json!({});
+        let mut converted = serde_json::Map::new();
         for key in ["start", "end"] {
-            if let Some(value) = timestamps.get(key) {
+            if let Some(value) = timestamps.get(key).filter(|v| !v.is_null()) {
                 let seconds = value
                     .as_u64()
                     .context("timestamp must be a positive integer")?;
+                if seconds == 0 {
+                    continue;
+                }
                 // Some modern SDKs already send milliseconds.
-                converted[key] = json!(if seconds < 1_000_000_000_000 {
+                let millis = if seconds < 1_000_000_000_000 {
                     seconds.checked_mul(1000).context("timestamp overflow")?
                 } else {
                     seconds
-                });
+                };
+                converted.insert(key.into(), json!(millis));
             }
         }
-        output["timestamps"] = converted;
+        if !converted.is_empty() {
+            output["timestamps"] = Value::Object(converted);
+        }
     }
     if let Some(images) = input.get("assets").filter(|value| !value.is_null())
         && let Some(resolved) = normalize_images(images, assets, addresses)?
@@ -637,24 +651,26 @@ fn normalize(
     if let Some(buttons) = input.get("buttons").filter(|v| !v.is_null()) {
         let buttons = buttons.as_array().context("buttons must be an array")?;
         ensure!(buttons.len() <= 2, "at most two buttons");
-        let mut labels = Vec::new();
-        let mut urls = Vec::new();
-        for button in buttons {
-            let label = button["label"].as_str().context("button needs a label")?;
-            let url = button["url"].as_str().context("button needs a URL")?;
-            ensure!(
-                !label.is_empty() && label.chars().count() <= 32,
-                "invalid button label"
-            );
-            ensure!(
-                url.len() <= 512 && (url.starts_with("https://") || url.starts_with("http://")),
-                "invalid button URL"
-            );
-            labels.push(label);
-            urls.push(url);
+        if !buttons.is_empty() {
+            let mut labels = Vec::new();
+            let mut urls = Vec::new();
+            for button in buttons {
+                let label = button["label"].as_str().context("button needs a label")?;
+                let url = button["url"].as_str().context("button needs a URL")?;
+                ensure!(
+                    !label.is_empty() && label.chars().count() <= 32,
+                    "invalid button label"
+                );
+                ensure!(
+                    url.len() <= 512 && (url.starts_with("https://") || url.starts_with("http://")),
+                    "invalid button URL"
+                );
+                labels.push(label);
+                urls.push(url);
+            }
+            output["buttons"] = json!(labels);
+            output["metadata"] = json!({"button_urls":urls});
         }
-        output["buttons"] = json!(labels);
-        output["metadata"] = json!({"button_urls":urls});
     }
     // Leave room for a custom status and the rest of the Gateway envelope.
     ensure!(
@@ -831,6 +847,89 @@ mod tests {
         assert_eq!(shown["assets"]["small_image"], "mp:artist");
         assert_eq!(shown["assets"]["large_image"], "mp:external/new-cover");
         assert_eq!(images.len(), 2);
+    }
+
+    #[test]
+    fn tolerates_nullable_and_empty_optional_fields_from_csharp_rpc_clients() {
+        // Fishstrap / Bloxstrap (discord-rpc-csharp) can serialize null nested
+        // fields, zero party sizes, empty optional strings, or empty buttons.
+        let images = external_lookup(&json!([
+            {
+                "url": "https://tr.rbxcdn.com/game-icon.png",
+                "external_asset_path": "mp:external/abc/https/tr.rbxcdn.com/game-icon.png"
+            },
+            {
+                "url": "https://thumbnails.roblox.com/headshot.png",
+                "external_asset_path": "external/def/https/thumbnails.roblox.com/headshot.png"
+            }
+        ]))
+        .unwrap();
+        let shown = normalize(
+            &json!({
+                "type": null,
+                "details": "Blox Fruits",
+                "state": "by Gamer Robot Inc.",
+                "details_url": "",
+                "state_url": null,
+                "status_display_type": 2,
+                "timestamps": {"start": 1765562569_u64, "end": null},
+                "party": {"id": null, "size": [0, 0]},
+                "secrets": {"join": null, "spectate": "", "match": null},
+                "assets": {
+                    "large_image": "https://tr.rbxcdn.com/game-icon.png",
+                    "large_text": "Blox Fruits",
+                    "small_image": "https://thumbnails.roblox.com/headshot.png",
+                    "small_text": "Playing as PlayerOne"
+                },
+                "buttons": [
+                    {"label": "See game page", "url": "https://www.roblox.com/games/2753915549"}
+                ]
+            }),
+            "1005469189907173486",
+            "Roblox",
+            None,
+            &images,
+        )
+        .unwrap();
+        assert_eq!(shown["name"], "Roblox");
+        assert_eq!(shown["details"], "Blox Fruits");
+        assert_eq!(shown["state"], "by Gamer Robot Inc.");
+        assert_eq!(shown["status_display_type"], 2);
+        assert_eq!(shown["timestamps"], json!({"start": 1765562569000_u64}));
+        assert!(shown.get("party").is_none());
+        assert!(shown.get("secrets").is_none());
+        assert!(shown.get("details_url").is_none());
+        assert_eq!(
+            shown["assets"]["large_image"],
+            "mp:external/abc/https/tr.rbxcdn.com/game-icon.png"
+        );
+        assert_eq!(
+            shown["assets"]["small_image"],
+            "mp:external/def/https/thumbnails.roblox.com/headshot.png"
+        );
+        assert_eq!(shown["assets"]["small_text"], "Playing as PlayerOne");
+        assert_eq!(shown["buttons"], json!(["See game page"]));
+
+        let cleared_optionals = normalize(
+            &json!({
+                "details": "",
+                "state": "",
+                "timestamps": {"start": 0, "end": null},
+                "assets": {"large_text": "", "small_text": ""},
+                "buttons": []
+            }),
+            "42",
+            "Roblox",
+            None,
+            &Assets::new(),
+        )
+        .unwrap();
+        assert!(cleared_optionals.get("details").is_none());
+        assert!(cleared_optionals.get("state").is_none());
+        assert!(cleared_optionals.get("timestamps").is_none());
+        assert!(cleared_optionals.get("assets").is_none());
+        assert!(cleared_optionals.get("buttons").is_none());
+        assert!(cleared_optionals.get("metadata").is_none());
     }
 
     #[test]

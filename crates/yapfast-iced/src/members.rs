@@ -1206,9 +1206,8 @@ pub fn activity_cards(
     }
     // What their presence says of it, which is more than the feed does.
     let doing = |member: &ChatMember, entry: &FeedEntry| {
-        member
-            .activities
-            .iter()
+        yapfast_core::yapfast_discord::activity::shown(&member.activities)
+            .into_iter()
             .find(|activity| match entry.kind {
                 Kind::Game | Kind::Launched => {
                     activity.kind == ActivityKind::Playing && activity.name == entry.title
@@ -3048,13 +3047,32 @@ impl<'a> View<'a> {
         } else if !look.status.is_empty()
             && themed.and_then(|rows| rows.sub) != Some(yapfast_core::themes::lists::SubLine::None)
         {
-            person = person.sub(self.cx.cover(
-                crate::privacy::Detail::Statuses,
-                self.cx.status_line(
-                    &look.status,
-                    StatusInk::under_name(self.cx.look.theme, opacity),
-                ),
-            ));
+            let status_el = self.cx.status_line(
+                &look.status,
+                StatusInk::under_name(self.cx.look.theme, opacity),
+            );
+            let status_el = match look.activity_tip.as_deref() {
+                Some(tip) if !self.cx.privacy.covers(crate::privacy::Detail::Statuses) => tooltip(
+                    status_el,
+                    crate::controls::tip_wrap(
+                        theme,
+                        container(
+                            text(tip)
+                                .size(12)
+                                .font(MEDIUM)
+                                .color(theme.token_colour("on-tooltip", theme.text)),
+                        )
+                        .max_width(260)
+                        .padding([6, 10])
+                        .style(crate::controls::tip_style(theme)),
+                    ),
+                    tooltip::Position::Left,
+                )
+                .gap(8)
+                .into(),
+                _ => status_el,
+            };
+            person = person.sub(self.cx.cover(crate::privacy::Detail::Statuses, status_el));
         }
         // Streamer mode covers the row's face, name and status as each is
         // chosen; its ground stays, and the nameplate (whose art may say

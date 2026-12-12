@@ -125,7 +125,9 @@ pub struct ActivityLook {
     /// A song's or show's start and end, in Unix seconds, for its bar.
     pub bar: Option<(u64, u64)>,
     pub large: Option<String>,
+    pub large_text: Option<String>,
     pub small: Option<String>,
+    pub small_text: Option<String>,
     /// A stream's address, and what the title opens.
     pub url: Option<String>,
     pub link: Option<String>,
@@ -397,9 +399,19 @@ pub fn activity_look(activity: &Activity, user: Option<&str>) -> Option<Activity
         .flatten();
     // The picture: its own, else the small one in its place, as Discord's
     // shows it; Spotify's card has no small one.
-    let (large, small) = match (text(&activity.large_image), text(&activity.small_image)) {
-        (Some(large), small) => (Some(large), small.filter(|_| !spotify)),
-        (None, small) => (small, None),
+    let (large, large_text, small, small_text) = match (
+        text(&activity.large_image),
+        text(&activity.large_text),
+        text(&activity.small_image),
+        text(&activity.small_text),
+    ) {
+        (Some(large), large_text, small, small_text) => (
+            Some(large),
+            large_text,
+            small.filter(|_| !spotify),
+            small_text.filter(|_| !spotify),
+        ),
+        (None, large_text, small, small_text) => (small, small_text.or(large_text), None, None),
     };
     Some(ActivityLook {
         heading,
@@ -418,7 +430,9 @@ pub fn activity_look(activity: &Activity, user: Option<&str>) -> Option<Activity
         bar,
         game: activity.kind == Kind::Playing,
         large,
+        large_text,
         small,
+        small_text,
         url: text(&activity.url).filter(|_| activity.kind == Kind::Streaming),
         link: text(&activity.link),
         buttons: match (user, activity.buttons.as_deref()) {
@@ -852,10 +866,46 @@ mod tests {
     #[test]
     fn a_small_picture_alone_takes_the_big_ones_place() {
         let small = card(json!({"type": 0, "name": "Game",
-            "assets": {"small_image": "mp:external/a/b.png"}}))
+            "assets": {"small_image": "mp:external/a/b.png", "small_text": "Playing as Alex"}}))
         .unwrap();
         assert!(small.large.is_some());
+        assert_eq!(small.large_text.as_deref(), Some("Playing as Alex"));
         assert_eq!(small.small, None);
+        assert_eq!(small.small_text, None);
+    }
+
+    #[test]
+    fn roblox_rich_presence_keeps_game_details_stats_and_image_hover_text() {
+        let looks = activity_looks(
+            &activities(&json!([
+                {"type": 0, "name": "Roblox", "application_id": "363445589247131668"},
+                {
+                    "type": 0,
+                    "name": "Roblox",
+                    "application_id": "1005469189907173486",
+                    "details": "Blox Fruits",
+                    "state": "Level 2550 · Sea 3",
+                    "status_display_type": 2,
+                    "assets": {
+                        "large_image": "mp:external/a/icon.png",
+                        "large_text": "Blox Fruits — Public Server (Singapore)",
+                        "small_image": "mp:external/b/avatar.png",
+                        "small_text": "Playing as PlayerOne"
+                    }
+                }
+            ])),
+            Some("1"),
+        );
+        assert_eq!(looks.len(), 1);
+        assert_eq!(
+            words(&looks[0]),
+            ("Playing", "Roblox", vec!["Blox Fruits", "Level 2550 · Sea 3"])
+        );
+        assert_eq!(
+            looks[0].large_text.as_deref(),
+            Some("Blox Fruits — Public Server (Singapore)")
+        );
+        assert_eq!(looks[0].small_text.as_deref(), Some("Playing as PlayerOne"));
     }
 
     #[test]

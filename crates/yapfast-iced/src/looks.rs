@@ -73,6 +73,8 @@ pub struct MemberLook {
     pub presence: Option<Presence>,
     /// The line under the name.
     pub status: Status,
+    /// Full Rich Presence details/stats for hovering the member's status line.
+    pub activity_tip: Option<String>,
 }
 
 /// What someone is up to, on one line under their name: its words, the
@@ -135,6 +137,61 @@ impl Status {
     pub fn is_empty(&self) -> bool {
         self.words.is_empty() && self.emoji.is_none() && self.icon == 0
     }
+}
+
+/// Rich Presence summary for hovering a member's status line: game heading,
+/// details, state/party, and distinct image hover text (e.g. Roblox game name,
+/// stats, server details, account name). None when the activity only has a bare
+/// name already shown inline.
+pub fn activity_tooltip(activities: &[yapfast_core::chat::Activity]) -> Option<String> {
+    let first = *yapfast_core::yapfast_discord::activity::shown(activities).first()?;
+    let has_rich = first.details.is_some()
+        || first.state.is_some()
+        || first.party.is_some()
+        || first.large_text.is_some()
+        || first.small_text.is_some();
+    if !has_rich {
+        return None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let push_unique = |lines: &mut Vec<String>, text: String| {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !lines.iter().any(|existing| existing == trimmed) {
+            lines.push(trimmed.to_owned());
+        }
+    };
+    let head = match first.kind {
+        yapfast_core::chat::ActivityKind::Playing => format!("Playing {}", first.name),
+        yapfast_core::chat::ActivityKind::Streaming => format!("Streaming {}", first.name),
+        yapfast_core::chat::ActivityKind::Listening => format!("Listening to {}", first.name),
+        yapfast_core::chat::ActivityKind::Watching => format!("Watching {}", first.name),
+        yapfast_core::chat::ActivityKind::Competing => format!("Competing in {}", first.name),
+        yapfast_core::chat::ActivityKind::Hang => return None,
+    };
+    push_unique(&mut lines, head);
+    if let Some(details) = first.details.as_deref() {
+        push_unique(&mut lines, details.to_owned());
+    }
+    let party_count = first.party.and_then(|(size, max)| match (size, max) {
+        (s, m) if s > 0 && m > 0 => Some(format!("({s} of {m})")),
+        (s, _) if s > 0 => Some(format!("({s})")),
+        _ => None,
+    });
+    match (first.state.as_deref(), party_count) {
+        (Some(state), Some(count)) => push_unique(&mut lines, format!("{state} {count}")),
+        (Some(state), None) => push_unique(&mut lines, state.to_owned()),
+        (None, Some(count)) => push_unique(&mut lines, count),
+        (None, None) => {}
+    }
+    for extra in [first.large_text.as_deref(), first.small_text.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if extra != &*first.name {
+            push_unique(&mut lines, extra.to_owned());
+        }
+    }
+    (lines.len() > 1).then(|| lines.join("\n"))
 }
 
 /// `text` on one line, its runs of space as one.
@@ -288,6 +345,7 @@ pub fn member_lines(
                 own.unwrap_or(&member.activities),
                 member.activity.as_deref(),
             ),
+            activity_tip: activity_tooltip(own.unwrap_or(&member.activities)),
         }))
     };
     if let Some(rows) = rows.filter(|rows| rows.members.len() == members.len()) {

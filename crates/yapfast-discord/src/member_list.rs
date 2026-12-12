@@ -576,8 +576,9 @@ pub fn activity(activities: &Value) -> Option<String> {
             return Some(text.join(" "));
         }
     }
-    crate::activity::activities(activities)
-        .iter()
+    let parsed = crate::activity::activities(activities);
+    crate::activity::shown(&parsed)
+        .into_iter()
         .find_map(crate::activity::Activity::line)
 }
 

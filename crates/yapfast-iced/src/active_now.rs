@@ -197,8 +197,7 @@ fn cards(state: &AppState) -> Vec<Card> {
     for friend in &state.friends {
         let group = match spots.get(friend.id.as_str()) {
             Some(spot) => Group::Voice(spot.0),
-            None => match friend
-                .activities
+            None => match yapfast_core::yapfast_discord::activity::shown(&friend.activities)
                 .first()
                 .and_then(|activity| activity.party_id.as_deref())
             {
@@ -238,7 +237,9 @@ fn group_card(
     let mut doing: Vec<(String, Doing<'_>)> = Vec::new();
     let mut spotify = false;
     for &friend in friends {
-        let Some(activity) = friend.activities.first() else {
+        let Some(&activity) = yapfast_core::yapfast_discord::activity::shown(&friend.activities)
+            .first()
+        else {
             continue;
         };
         let Some(application) = application(activity) else {
