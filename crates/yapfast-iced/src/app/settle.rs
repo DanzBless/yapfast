@@ -33,11 +33,17 @@ impl App {
                 self.shell.focused,
                 self.win.settings.get().is_some(),
                 self.layout.theme_performance,
-                self.layout.reduce_motion,
+                self.layout.reduced_motion(),
                 self.themes.unfocused(&self.theme.id),
             ),
             account: &self.account,
             build: &self.build,
+            #[cfg(feature = "plugins")]
+            plugins_ui: self.plugin_ui.as_deref(),
+            #[cfg(feature = "plugins")]
+            plugin_kept: &self.plugin_kept,
+            #[cfg(feature = "plugins")]
+            consent_since: self.consent_since.as_ref().map(|(_, since)| *since),
             video: &self.video,
             scale: self.device_scale(),
             keybinds: &self.keybinds,
@@ -61,6 +67,7 @@ impl App {
             composer: &self.composer,
             playback: &self.playback,
             modifiers: self.modifiers,
+            delete_held: self.delete_held,
             in_server: self.in_server,
             post_author: self.post_author.as_deref(),
             header: &self.header,
@@ -78,7 +85,10 @@ impl App {
             open: crate::ctx::Open {
                 members: crate::header::members_shown(self),
                 aside: crate::thread::aside_shown(self),
+                header_tools: crate::window_bar::header_tools(self),
             },
+            privacy: crate::privacy::shown(self),
+            toast: self.privacy.toast.as_ref(),
         }
     }
 
@@ -123,11 +133,20 @@ impl App {
     }
 
     pub fn settings_escape(&mut self) -> Task<Message> {
-        let mut cx = cx!(self);
-        if let Some(settings) = self.win.settings.get_mut() {
-            settings.escape(&mut cx);
+        // A theme colour's pad open on Profiles' form closes first, as on
+        // the card's editor.
+        if let Some(editor) = self.profiles.editor.get_mut()
+            && editor.page
+            && let Some(closed) = editor.close_open()
+        {
+            return Task::batch([closed, self.settle()]);
         }
-        self.settle()
+        let mut cx = cx!(self);
+        let task = match self.win.settings.get_mut() {
+            Some(settings) => settings.escape(&mut cx),
+            None => Task::none(),
+        };
+        Task::batch([task, self.settle()])
     }
 
     /// Whether a keybind is being recorded, so the keys go to it.
@@ -162,6 +181,7 @@ impl App {
         if self.follow_protected() {
             tasks.push(self.settle_pass());
         }
+        self.theme.reduced_motion = self.layout.reduced_motion();
         let videos = self
             .win
             .settings
@@ -186,6 +206,8 @@ impl App {
         // A resize's glass or a sound choice's cues reach the theme shown.
         self.themes.refresh_metrics(&mut self.theme);
         self.sync_cues();
+        crate::privacy::settle(self);
+        self.check_theme_transition();
         Task::batch(tasks)
     }
 
@@ -202,6 +224,12 @@ impl App {
             for request in std::mem::take(&mut self.requests) {
                 match request {
                     Request::Close(screen) => self.close_screen(screen, Why::User),
+                    Request::OpenSettings(section) => {
+                        let mut cx = cx!(self);
+                        let settings = self.win.settings.open(|| Settings::open(&mut cx));
+                        tasks.push(settings.show(section, &mut cx));
+                        self.win.settings_section = section;
+                    }
                     Request::CloseMenus => self.win.menu = None,
                     Request::ClosePopups => {
                         crate::call::popups::close_popup(self);
@@ -227,6 +255,8 @@ impl App {
                     Request::TitleBar(system) => {
                         tasks.push(crate::window_bar::choose_title_bar(self, system));
                     }
+                    Request::DiscordBar(on) => crate::window_bar::show_discord_bar(self, on),
+                    Request::SeeThrough => tasks.push(self.see_through_changed()),
                     Request::LookForUpdates(announce) => {
                         crate::updates::look_for_updates(self, announce);
                     }
@@ -235,6 +265,9 @@ impl App {
                         crate::picker::keep_emoji(self, near, first);
                     }
                     Request::Restart => tasks.push(self.restart()),
+                    Request::ReadSystemMotion => tasks.push(crate::shell::read_system_motion()),
+                    #[cfg(feature = "plugins")]
+                    Request::RefreshPlugins => self.refresh_plugins(),
                     Request::PlaceEmoji { target, key } => {
                         tasks.push(crate::picker::place_emoji(self, target, key));
                     }
@@ -252,6 +285,14 @@ impl App {
             }
         }
         for pref in heard {
+            if pref == Pref::Theme
+                && theme_applied
+                && let Some(capture) = self.capture_theme_transition()
+            {
+                tasks.push(capture);
+                theme_applied = false;
+                continue;
+            }
             tasks.push(self.changed(pref));
         }
         if theme_applied {
@@ -305,7 +346,7 @@ impl App {
 
     /// A preference others show changed: the root does its part, then each
     /// screen open hears of it.
-    fn changed(&mut self, pref: Pref) -> Task<Message> {
+    pub(super) fn changed(&mut self, pref: Pref) -> Task<Message> {
         let mut task = Task::none();
         match pref {
             Pref::Clock | Pref::Rows => {
@@ -314,11 +355,21 @@ impl App {
                 self.dirty = true;
             }
             Pref::Roster => self.show_roster(false),
+            Pref::Sidebar => {
+                // The header is made again only as the lists' key changes.
+                self.lists_shown = None;
+                self.dirty = true;
+            }
             Pref::Keybinds => task = crate::keybinds::watch_keybinds(self),
             Pref::Idle => crate::away::idle_setting_changed(self),
             Pref::Theme => {
                 self.shown_protected = self.protected();
+                let before = self.theme.id.clone();
                 self.show_wanted_theme();
+                // Another theme may bring its own window look.
+                if self.theme.id != before {
+                    task = self.see_through_changed();
+                }
             }
             Pref::DesktopIcon(target) => task = self.change_desktop_icon(target),
             Pref::Noise => {

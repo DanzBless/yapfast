@@ -22,9 +22,12 @@ use yapfast_core::{
     application::{Application, StickerUse},
     chat::Sticker,
     keybinds::{Binding, Shortcut},
+    ring::{self, Tone},
     theme::Custom,
-    themes::Performance,
+    themes::{Performance, media::SoundSlot},
 };
+
+use crate::custom_sounds::{self, Choice};
 
 pub use yapfast_core::layout_file::LAYOUT;
 
@@ -52,16 +55,31 @@ pub struct Layout {
     /// Slint build's defaults: notification replacements on, interface cues off,
     /// interface volume 50%.
     pub theme_sounds: BTreeMap<String, crate::themes::SoundPrefs>,
-    /// How much of an installed theme runs, and whether its motion stays
-    /// still. Colours and fonts apply at every setting.
+    /// How much of an installed theme runs. Colours and fonts apply at
+    /// every setting.
     pub theme_performance: Performance,
+    /// Reduced motion, as Settings → Accessibility (or Themes) chose it.
+    /// While `sync_reduced_motion` is on, what the desktop asks for decides
+    /// instead (`system_reduced_motion`, read as the window opens and each
+    /// time it takes the focus), as Discord's "Sync with computer setting";
+    /// [`Layout::reduced_motion`] is the one that counts.
     pub reduce_motion: bool,
+    pub sync_reduced_motion: bool,
+    #[serde(skip)]
+    pub system_reduced_motion: bool,
+    /// Reduced motion came on and stilled GIFs, emoji and stickers, as
+    /// Discord's client overrides its animation settings then; choosing
+    /// when they play, or reduced motion going, lets go of it.
+    pub animate_stilled: bool,
     /// Whether an installed theme's channel transition is allowed. Off by
     /// default, matching the Slint build.
     pub theme_transitions: bool,
     /// Settings → Appearance → Readable text: reading roles use Wired's
     /// stock face and weight while the rest of an installed theme remains.
     pub readable_text: bool,
+    /// Settings → Appearance → See-through: how much of the desktop shows
+    /// through the window, and whether it's blurred or frosted.
+    pub see_through: crate::see_through::SeeThrough,
     /// The rail's open folders, by folder id.
     pub open_folders: BTreeSet<String>,
     /// The one folder open in a theme's server tree that opens one at a
@@ -77,14 +95,86 @@ pub struct Layout {
     pub members_hidden: bool,
     /// Copy ID shows in menus, as Discord's Developer Mode.
     pub developer_mode: bool,
+    /// The plugin devtools show on each plugin's page (Settings → Plugins →
+    /// Advanced); off until turned on.
+    pub plugin_devtools: bool,
+    /// The plugins whose changes to Yapfast's own interface (colours, sizes,
+    /// hidden parts) are turned off, by id: each runs, and draws in its
+    /// slots, without them.
+    pub plugin_looks_off: BTreeSet<String>,
+    /// The Installed tab's order: `name` (or nothing), `cpu` (the last ten
+    /// seconds), `memory` or `total` (processor time since Yapfast started).
+    pub plugin_sort: String,
+    /// The marketplace lists plugins as tiles (cards) rather than as rows;
+    /// rows until turned on.
+    pub plugin_market_cards: bool,
+    /// The marketplace's tags switched on, lowercase: a plugin shows when it
+    /// has any of them (its tags, or its category); none shows every one.
+    pub plugin_market_tags: BTreeSet<String>,
+    /// The marketplace's order: `name` (or nothing), `author` or `reach`.
+    pub plugin_market_sort: String,
+    /// What marks a plugin heavy on its row: more than this share of one core
+    /// over the last ten seconds, in percent, or more than this much memory,
+    /// in MiB. Nothing chosen is the default; `u32::MAX` never marks one.
+    pub plugin_heavy_cpu: Option<u32>,
+    pub plugin_heavy_memory: Option<u32>,
+    /// Whether a strip over the conversation says so when a plugin's Discord
+    /// requests come close to Discord's rate limits; on unless turned off. The plugin's page says
+    /// it either way.
+    pub plugin_rate_warnings: Option<bool>,
+    /// Whether what plugins draw says whose it is in a small line over it
+    /// (a card under a message, a notice, a dialog, a picker tab, "Styled by"
+    /// under styled words), as well as on hover. Off by default: plugins'
+    /// drawings look as Yapfast's own, and say whose they are on hover.
+    pub plugin_credits: bool,
+    /// Settings → Plugins' "From another client": its hint on Installed was
+    /// closed, and the whole of it hidden (Advanced). Nothing of another
+    /// client's is kept, only these two choices.
+    pub plugin_bring_hint_closed: bool,
+    pub plugin_bring_hidden: bool,
+    /// A marketplace plugin that asks for nothing risky installs without its
+    /// review (Settings → Plugins → Advanced); reviewed first until turned on.
+    pub plugin_skip_review: bool,
+    /// A plugin installed from the marketplace or a URL turns on once it is
+    /// written, after the review it always shows (Settings → Plugins →
+    /// Advanced); left off until turned on.
+    pub plugin_turn_on_installed: bool,
+    /// How many plugins' rows a menu shows before the rest fold under More
+    /// from plugins (`menus::PLUGIN_ROWS` when nothing's chosen, 0 for all),
+    /// and the rows pinned to show whatever the count, by plugin and words
+    /// (`menus::pin_key`).
+    pub plugin_menu_rows: Option<u32>,
+    /// Where plugins' toasts stack (`plugin_toasts::Corner::id`; bottom
+    /// right when nothing's chosen), whether the newest is on top (else
+    /// nearest the corner's edge), how many show at once and for how many
+    /// seconds each (0 until closed).
+    pub plugin_toast_corner: Option<String>,
+    pub plugin_toast_newest_on_top: Option<bool>,
+    pub plugin_toast_most: Option<u32>,
+    pub plugin_toast_seconds: Option<u32>,
+    pub plugin_menu_pins: Vec<String>,
     /// How calls are joined: unmuted unless turned off, and deafened.
     pub unmute_on_join: Option<bool>,
     pub deafen_on_join: bool,
+    /// The dock lists who else is in the call under its status; off
+    /// unless turned on, as Discord's "Show Voice Users".
+    pub dock_people: bool,
+    /// The line over a call saying it stays connected while browsing,
+    /// closed for good.
+    pub hide_voice_hint: bool,
     /// Long messages fold to twelve lines, with Show more.
     pub collapse_long: bool,
+    /// Whether a menu row's submenu opens beside the menu, or folds down
+    /// inside it under its row; and whether a folding list slides open or
+    /// snaps. Unset, `menus::SUBMENUS_BESIDE` decides the first (beside).
+    pub submenus_beside: Option<bool>,
+    pub submenus_slide: Option<bool>,
     /// Holding Alt over a channel or DM in the sidebar peeks at its newest
     /// messages; off unless turned on.
     pub peek_channels: bool,
+    /// With a message's menu open, 1 to 4 add its quick reactions, each
+    /// numbered in its corner; off unless turned on.
+    pub reaction_digits: bool,
     /// The DM list's search is Discord's "Find or start a conversation"
     /// button, which opens the quick switcher, instead of a filter; off
     /// unless turned on.
@@ -103,8 +193,32 @@ pub struct Layout {
     /// has its own width.
     pub sidebar_width: Option<f32>,
     pub members_width: Option<f32>,
+    /// The widths enabled plugins give the two before they are dragged, kept
+    /// here by the window, never read from the file.
+    #[serde(skip)]
+    pub plugin_sidebar_width: Option<f32>,
+    #[serde(skip)]
+    pub plugin_members_width: Option<f32>,
+    /// How wide a plugin's column beside the rail is while one shows
+    /// (`plugin_column`), kept here by the window for the geometry that
+    /// reads the layout alone, never read from the file.
+    #[serde(skip)]
+    pub plugin_column_width: f32,
+    /// The panes a plugin folds (`ui.fold_panes`) as the window draws them
+    /// now, kept here for the geometry that reads the layout alone, never
+    /// read from the file.
+    #[serde(skip)]
+    pub folds: crate::pane_fold::Shown,
+    /// A plugin takes rows dragged beside the conversation (`row_drags`),
+    /// so a row's press arms the drag; kept here for the views, never read
+    /// from the file.
+    #[serde(skip)]
+    pub row_drags: bool,
     /// How wide the thread beside the channel was dragged.
     pub aside_width: Option<f32>,
+    /// How wide a room in split view (`ui.open_beside`) was dragged, apart
+    /// from the thread's; none is half the room beside the sidebar.
+    pub split_width: Option<f32>,
     /// How wide the picture in the window's corner was dragged: the stream
     /// watched, this account's screen or a camera.
     pub corner_width: Option<f32>,
@@ -116,6 +230,10 @@ pub struct Layout {
     /// desktop's way decides.
     pub zoom: Option<f32>,
     pub system_title_bar: Option<bool>,
+    /// Discord's bar (Back and Forward, where you are, Inbox and Help)
+    /// shows unless turned off: under the desktop's title bar, or in
+    /// Yapfast's own, which then keeps only the window's buttons.
+    pub discord_bar: Option<bool>,
     /// The window's size, its place and whether it was maximized, for the
     /// next start.
     pub placement: Option<Placement>,
@@ -130,18 +248,28 @@ pub struct Layout {
     pub sticker_favorites: Vec<KeptSticker>,
     /// The Keybinds page's keybinds, in its order.
     pub keybinds: Vec<Binding>,
+    /// The plugin keybind actions whose suggested keys were offered once
+    /// (`keybinds[].default`), so one the person removed isn't bound again.
+    pub plugin_keybind_defaults: Vec<yapfast_core::keybinds::PluginAction>,
     /// Each place's searches, newest first, by server or DM id, as
     /// Discord's box keeps them (`search_popout::HISTORY`).
     pub search_history: HashMap<String, Vec<String>>,
     /// The inbox's last tab ("unreads" or "mentions").
     pub inbox_tab: Option<String>,
+    /// The rooms folded in the inbox's Unreads tab, which Discord keeps as
+    /// each channel's `collapsed_in_inbox`.
+    pub inbox_folded: Vec<String>,
     /// The Mentions tab's filter, kept as `recent_mention_filter`
     /// ([`crate::window_bar::MENTION_FILTER_KEY`]).
     #[serde(rename = "recent_mention_filter")]
     pub mention_filter: crate::window_bar::MentionFilter,
+    /// Streamer mode's choices; see [`crate::privacy::Prefs`].
+    pub streamer_mode: crate::privacy::Prefs,
     /// What calls send and play; see [`Voice`].
     #[serde(flatten)]
     pub voice: Voice,
+    /// Settings → Advanced → Network; see [`Network`].
+    pub network: Network,
     /// What Settings' other pages keep; see [`Prefs`].
     #[serde(flatten)]
     pub prefs: Prefs,
@@ -206,6 +334,7 @@ impl KeptSticker {
             format: self.format,
             picture: self.picture.clone(),
             usable: true,
+            tags: String::new(),
         }
     }
 }
@@ -216,20 +345,43 @@ impl KeptSticker {
 #[serde(default)]
 pub struct Prefs {
     /// Messages: the clock, its seconds, the date's order (an index into
-    /// `clock::DateFormat::ALL`, following the clock unless chosen), the
-    /// text's size (0 small, 1 default, 2 large), link previews, boost gems,
-    /// mentioning those replied to, tracking taken out of links sent,
-    /// sharing that this account types, and when animations play.
-    pub twelve_hour_clock: bool,
+    /// `clock::DateFormat::ALL`, following the clock unless chosen), link
+    /// previews, boost gems, mentioning those replied to, tracking taken out
+    /// of links sent, sharing that this account types; and Accessibility's
+    /// text size in chat and when animations play. The text size is
+    /// `chat_text_size` in pixels; before it, older versions kept
+    /// `text_size` (0 small, 1 default, 2 large), which counts while the
+    /// pixels are unset ([`Prefs::text_px`]).
+    /// None follows the system. Older layouts store an explicit boolean.
+    pub twelve_hour_clock: Option<bool>,
     pub clock_seconds: bool,
     pub date_format: Option<i32>,
     pub text_size: Option<i32>,
+    pub chat_text_size: Option<u8>,
+    pub scroll_speed: Option<u16>,
+    /// Accessibility's Chat Message Display and Space Between Message
+    /// Groups, and Messages' Show user avatars, as Discord's client keeps
+    /// them (`messageDisplayCompact`, `messageGroupSpacing`,
+    /// `displayCompactAvatars`): Default (cozy) until Compact is chosen,
+    /// the spacing unset (the display's own) until one is, and no avatars
+    /// in Compact until they're asked for.
+    pub message_display_compact: bool,
+    pub message_group_spacing: Option<u8>,
+    pub display_compact_avatars: bool,
     pub link_previews: Option<bool>,
     pub boost_gems: Option<bool>,
+    /// The open server's boost goal over its channels; shown unless
+    /// turned off.
+    pub boost_goal: Option<bool>,
+    pub plain_folder_icons: bool,
     pub reply_ping: Option<bool>,
     pub strip_tracking: Option<bool>,
     pub share_typing: Option<bool>,
     pub animate: Animate,
+    pub animate_gifs: Option<bool>,
+    pub animate_stickers: Option<bool>,
+    pub animate_emoji: Option<bool>,
+    pub animate_other_images: Option<bool>,
     /// Appearance's profile switches, and nameplates.
     pub nameplates: Option<bool>,
     pub profile_effects: Option<bool>,
@@ -245,6 +397,9 @@ pub struct Prefs {
     pub profile_frames: Option<bool>,
     /// Profile backgrounds: the banner picture and its colour.
     pub profile_backgrounds: Option<bool>,
+    /// Connections on the floating profile card, as the full profile
+    /// shows them: the window's alone, and off until it's chosen.
+    pub card_connections: bool,
     /// A theme's text glow: the soft edge it puts round text, which is
     /// drawing rather than a profile's cosmetic.
     pub text_glow: Option<bool>,
@@ -254,6 +409,10 @@ pub struct Prefs {
     /// The font files Appearance's Font chose to draw the window in, in the
     /// order they were added; none keeps DM Sans.
     pub ui_font_files: Vec<String>,
+    /// Font smoothing set in Appearance.
+    pub font_smoothing: Option<FontSmoothing>,
+    /// The previous format, kept for existing layout files.
+    pub font_antialiasing: Option<bool>,
     /// Notifications: shown, saying what messages say, flashing the
     /// taskbar.
     pub notifications: Option<bool>,
@@ -264,6 +423,11 @@ pub struct Prefs {
     pub gpu_rendering: bool,
     pub close_to_tray: Option<bool>,
     pub multiple_windows: bool,
+    pub log_level: Option<yapfast_core::logging::LogLevel>,
+    /// Advanced's Start minimized: the startup entry is the setting while
+    /// it's on, and this keeps the choice while it's off, as Discord keeps
+    /// `START_MINIMIZED` apart from opening on startup. Off until chosen.
+    pub start_minimized: bool,
     /// Discord: channels this account can't see listed locked, reading
     /// marked on Discord, idle shown while away.
     pub show_hidden_channels: bool,
@@ -302,7 +466,38 @@ pub fn active_blocked(blocked: &[BlockedGame]) -> Vec<String> {
         .collect()
 }
 
-/// When GIFs, animated emoji and stickers play, as Messages' choice.
+#[derive(Clone, Copy, Debug)]
+pub enum AnimationKind {
+    Gif,
+    Sticker,
+    Emoji,
+    Other,
+}
+
+impl AnimationKind {
+    pub fn enabled(self, prefs: &Prefs) -> bool {
+        match self {
+            Self::Gif => prefs.animate_gifs,
+            Self::Sticker => prefs.animate_stickers,
+            Self::Emoji => prefs.animate_emoji,
+            Self::Other => prefs.animate_other_images,
+        }
+        .unwrap_or(true)
+    }
+
+    pub fn set(self, prefs: &mut Prefs, on: bool) -> &'static str {
+        let (key, value) = match self {
+            Self::Gif => ("animate_gifs", &mut prefs.animate_gifs),
+            Self::Sticker => ("animate_stickers", &mut prefs.animate_stickers),
+            Self::Emoji => ("animate_emoji", &mut prefs.animate_emoji),
+            Self::Other => ("animate_other_images", &mut prefs.animate_other_images),
+        };
+        *value = Some(on);
+        key
+    }
+}
+
+/// When animated images play, as chosen in Accessibility.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Animate {
@@ -311,9 +506,110 @@ pub enum Animate {
     Focused,
     Always,
     Never,
+    Hover,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontSmoothing {
+    None,
+    Grayscale,
+    Subpixel,
+}
+
+impl FontSmoothing {
+    pub fn renderer_mode(self) -> iced::advanced::graphics::text::cosmic_text::FontSmoothing {
+        use iced::advanced::graphics::text::cosmic_text::FontSmoothing as Mode;
+
+        match self {
+            Self::None => Mode::None,
+            Self::Grayscale => Mode::Grayscale,
+            Self::Subpixel => Mode::Subpixel,
+        }
+    }
+}
+
+/// The text sizes in chat Accessibility offers, in pixels, as Discord's
+/// `FONT_SIZES`; 15 is Yapfast's default, where Discord's is 16.
+pub const TEXT_SIZES: [u8; 7] = [12, 14, 15, 16, 18, 20, 24];
+pub const DEFAULT_TEXT_SIZE: u8 = 15;
+
+impl Layout {
+    /// Whether motion is reduced: the system's wish while synced to it, the
+    /// person's choice otherwise.
+    pub fn reduced_motion(&self) -> bool {
+        if self.sync_reduced_motion {
+            self.system_reduced_motion
+        } else {
+            self.reduce_motion
+        }
+    }
+
+    /// When GIFs, emoji and stickers play: never while reduced motion
+    /// stills them, as chosen otherwise.
+    pub fn animate(&self) -> Animate {
+        if self.animate_stilled && self.reduced_motion() {
+            Animate::Never
+        } else {
+            self.prefs.animate
+        }
+    }
+}
+
+pub const SCROLL_SPEEDS: [u16; 7] = [25, 50, 100, 150, 200, 250, 300];
+
+/// Space Between Message Groups' marks, in pixels, as Discord's client
+/// offers them.
+pub const GROUP_SPACINGS: [u8; 5] = [0, 4, 8, 16, 24];
+
+#[test]
+fn font_smoothing_reads_existing_layouts() {
+    for (json, expected) in [
+        (r#"{}"#, FontSmoothing::Grayscale),
+        (r#"{"font_antialiasing":true}"#, FontSmoothing::Grayscale),
+        (r#"{"font_antialiasing":false}"#, FontSmoothing::None),
+        (
+            r#"{"font_antialiasing":false,"font_smoothing":"subpixel"}"#,
+            FontSmoothing::Subpixel,
+        ),
+    ] {
+        let layout: Layout = serde_json::from_str(json).expect("valid layout");
+        assert_eq!(layout.prefs.font_smoothing(), expected);
+    }
 }
 
 impl Prefs {
+    pub fn font_smoothing(&self) -> FontSmoothing {
+        self.font_smoothing.unwrap_or(match self.font_antialiasing {
+            Some(false) => FontSmoothing::None,
+            Some(true) | None => FontSmoothing::Grayscale,
+        })
+    }
+
+    pub fn scroll_speed(&self) -> u16 {
+        self.scroll_speed
+            .filter(|speed| SCROLL_SPEEDS.contains(speed))
+            .unwrap_or(100)
+    }
+
+    /// The space between message groups chosen, one of Discord's marks;
+    /// unset, the display's own: the theme's in Default, none in Compact.
+    pub fn group_spacing(&self) -> Option<u8> {
+        self.message_group_spacing
+            .filter(|spacing| GROUP_SPACINGS.contains(spacing))
+    }
+
+    /// Messages' text size in pixels: the one chosen, at the nearest size
+    /// offered, or what older versions' three sizes were (14, 15 and 18).
+    pub fn text_px(&self) -> u8 {
+        match (self.chat_text_size, self.text_size) {
+            (Some(px), _) => nearest_text_size(px),
+            (None, Some(0)) => 14,
+            (None, Some(2)) => 18,
+            (None, _) => DEFAULT_TEXT_SIZE,
+        }
+    }
+
     pub fn tray_uses_application_icon(&self) -> bool {
         use crate::desktop::IconChoice;
         self.tray_uses_application_icon.unwrap_or_else(|| {
@@ -358,6 +654,11 @@ impl Prefs {
         yapfast_core::discord::set_blocked_games(&active_blocked(&self.blocked_games));
     }
 
+    pub fn twelve_hour(&self) -> bool {
+        self.twelve_hour_clock
+            .unwrap_or_else(crate::system_clock::twelve_hour)
+    }
+
     /// Hands the date's order and the clock to what formats times.
     pub fn apply_clock(&self) {
         use yapfast_core::clock;
@@ -367,8 +668,31 @@ impl Prefs {
                 .copied()
         }));
         // After the date's order, which Discord's timestamps follow.
-        clock::set_twelve_hour_clock(self.twelve_hour_clock);
+        clock::set_twelve_hour_clock(self.twelve_hour());
     }
+}
+
+/// The text size offered nearest to `px`, the smaller of two as near.
+pub fn nearest_text_size(px: u8) -> u8 {
+    TEXT_SIZES
+        .into_iter()
+        .min_by_key(|size| size.abs_diff(px))
+        .unwrap_or(DEFAULT_TEXT_SIZE)
+}
+
+#[cfg(test)]
+#[test]
+fn the_text_size_carries_over_and_snaps_to_the_sizes_offered() {
+    use serde_json::json;
+
+    let size = |value| serde_json::from_value::<Prefs>(value).unwrap().text_px();
+    assert_eq!(size(json!({})), 15, "today's default");
+    assert_eq!(size(json!({"text_size": 0})), 14, "older Small");
+    assert_eq!(size(json!({"text_size": 2})), 18, "older Large");
+    assert_eq!(size(json!({"text_size": 2, "chat_text_size": 20})), 20);
+    assert_eq!(size(json!({"chat_text_size": 22})), 20);
+    assert_eq!(size(json!({"chat_text_size": 99})), 24);
+    assert_eq!(size(json!({"chat_text_size": 1})), 12);
 }
 
 #[cfg(test)]
@@ -421,6 +745,10 @@ pub struct Voice {
     pub noise_strength: yapfast_core::noise::Strength,
     pub reduce_room_echo: bool,
     pub windows_microphone_effects: bool,
+    /// Stereo, the bitrate, the boost and the raw microphone, under one
+    /// key: see [`yapfast_core::voice_modules`].
+    pub voice_modules: yapfast_core::voice_modules::Modules,
+    pub discord_voice_qos: bool,
     /// The quietest speech Discord calls send, in dBFS.
     pub input_sensitivity: Option<i32>,
     /// Push to talk, its keybind and its release delay in ms.
@@ -428,9 +756,9 @@ pub struct Voice {
     pub push_to_talk_key: Option<Shortcut>,
     pub push_to_talk_release_delay: Option<u32>,
     /// How loud calls send the microphone and play, as sliders'
-    /// percentages from 0% to 200%; 100% unless changed.
-    pub microphone_volume: Option<u8>,
-    pub speaker_volume: Option<u8>,
+    /// percentages from 0% to 400%; 100% unless changed.
+    pub microphone_volume: Option<u16>,
+    pub speaker_volume: Option<u16>,
     /// People's own volumes and their streams', by Discord or Matrix id.
     pub volumes: std::collections::BTreeMap<String, f32>,
     pub stream_volumes: std::collections::BTreeMap<String, f32>,
@@ -442,12 +770,25 @@ pub struct Voice {
     pub video_disabled_people: BTreeSet<String>,
     /// Encoding a shared screen on the GPU; on unless turned off.
     pub gpu_encoding: Option<bool>,
+    /// Shows the local stream preview at the outgoing resolution.
+    pub enhanced_live_preview: bool,
+    /// Omit the mouse pointer from shared screens and windows.
+    pub hide_share_cursor: bool,
     /// Yapfast's sounds: their instrument, how loud as a slider's
     /// percentage, and each one's own volume while adjusted.
     pub sound_set: yapfast_core::sounds::SoundSet,
     pub sound_volume: Option<u8>,
     pub adjust_each_sound: bool,
     pub each_sound: std::collections::BTreeMap<yapfast_core::sounds::Sound, u8>,
+    /// Sound files of the user's own in place of Yapfast's sounds and call
+    /// tones, while on; off unless turned on.
+    pub custom_sound_set: Option<bool>,
+    /// Which sounds play their file; one with a file and no choice does.
+    pub(crate) custom_sound_choices: BTreeMap<SoundSlot, Choice>,
+    /// The files, decoded, from this device's data folder; loaded only while
+    /// the custom set is on.
+    #[serde(skip)]
+    pub(crate) custom_sounds: crate::custom_sounds::CustomSounds,
 }
 
 /// How calls decide when to send the microphone, as Discord's Input Mode.
@@ -468,6 +809,8 @@ impl Voice {
         noise::set_strength(self.noise_strength);
         noise::set_dereverb(self.reduce_room_echo);
         yapfast_core::set_windows_effects(self.windows_microphone_effects);
+        yapfast_core::voice_modules::set(self.voice_modules);
+        yapfast_core::yapfast_discord::voice_qos::set_enabled(self.discord_voice_qos);
         let sensitivity = self
             .input_sensitivity
             .unwrap_or(noise::DEFAULT_SENSITIVITY as i32)
@@ -480,6 +823,7 @@ impl Voice {
                 .min(push_to_talk::MOST_RELEASE_DELAY),
         );
         self.play_volumes();
+        self.apply_rings();
         for (person, gain) in &self.volumes {
             volume::set(volume::Kind::Voice, person, *gain);
         }
@@ -499,6 +843,8 @@ impl Voice {
             volume::disable_video(person, true);
         }
         yapfast_core::stream_worker::set_hardware_encoding(self.gpu_encoding.unwrap_or(true));
+        yapfast_core::stream_worker::set_enhanced_preview(self.enhanced_live_preview);
+        yapfast_core::stream_worker::set_hide_cursor(self.hide_share_cursor);
     }
 
     /// Calls send the microphone and play at the volume sliders' values.
@@ -507,9 +853,9 @@ impl Voice {
         // as it opens: one checking them holds them meanwhile.
         #[cfg(test)]
         let _held = (!tests::HOLDING.get()).then(tests::lock);
-        let gain = |value: Option<u8>| {
-            yapfast_core::volume::from_slider(f32::from(value.unwrap_or(100).min(200)))
-        };
+        use yapfast_core::volume::{MAX_PERCENT, from_slider};
+        let gain =
+            |value: Option<u16>| from_slider(f32::from(value.unwrap_or(100).min(MAX_PERCENT)));
         yapfast_core::volume::set_microphone(gain(self.microphone_volume));
         yapfast_core::volume::set_speakers(gain(self.speaker_volume));
     }
@@ -524,6 +870,81 @@ impl Voice {
             .filter(|_| self.adjust_each_sound)
             .unwrap_or(100);
         gain(self.sound_volume.unwrap_or(100)) * gain(each)
+    }
+
+    pub(crate) fn uses_custom_sounds(&self) -> bool {
+        self.custom_sound_set.unwrap_or(false)
+    }
+
+    pub(crate) fn sound_choice(&self, slot: SoundSlot) -> Choice {
+        let file = self.custom_sounds.contains_key(&slot);
+        match self.custom_sound_choices.get(&slot).copied() {
+            None if file => Choice::File,
+            Some(Choice::File) if !file => Choice::Default,
+            choice => choice.unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn apply_rings(&self) {
+        ring::set_custom(Tone::ALL.map(|tone| {
+            if !self.uses_custom_sounds() {
+                return None;
+            }
+            let slot = custom_sounds::ring_slot(tone);
+            match self.sound_choice(slot) {
+                Choice::Default => None,
+                Choice::File => self.custom_sounds.get(&slot).cloned(),
+            }
+        }));
+    }
+
+    /// Plays the user's file for `sound`, else the theme's sound or the set's.
+    pub fn play_sound(&self, sound: yapfast_core::sounds::Sound, speaker: Option<&str>) {
+        self.play_sound_at(sound, speaker, 1.0);
+    }
+
+    /// [`Self::play_sound`] at `share` of its loudness.
+    pub fn play_sound_at(
+        &self,
+        sound: yapfast_core::sounds::Sound,
+        speaker: Option<&str>,
+        share: f32,
+    ) {
+        let gain = self.sound_gain(sound) * share.clamp(0.0, 1.0);
+        self.play_sound_with_gain(sound, gain, speaker);
+    }
+
+    /// `sound` as the person set it (their own file for it, else the sound
+    /// set), at `gain` from [`yapfast_core::sounds::gain`]: what another
+    /// event's sound a plugin put in its place plays at.
+    pub fn play_sound_with_gain(
+        &self,
+        sound: yapfast_core::sounds::Sound,
+        gain: f32,
+        speaker: Option<&str>,
+    ) {
+        use yapfast_core::sounds;
+        if let Some(samples) = self.custom_file(sound) {
+            return sounds::play_decoded(samples.clone(), gain, speaker);
+        }
+        sounds::play(self.sound_set, sound, gain, speaker);
+    }
+
+    /// The person's own file for `sound` while the Custom sound set is on
+    /// and that sound plays its file (Settings → Sounds): what plays in
+    /// place of the theme's or the set's sound.
+    pub(crate) fn custom_file(
+        &self,
+        sound: yapfast_core::sounds::Sound,
+    ) -> Option<&std::sync::Arc<[i16]>> {
+        if !self.uses_custom_sounds() {
+            return None;
+        }
+        let slot = SoundSlot::of_sound(sound);
+        if self.sound_choice(slot) != Choice::File {
+            return None;
+        }
+        self.custom_sounds.get(&slot)
     }
 }
 
@@ -669,6 +1090,9 @@ impl Layout {
     pub fn open(root: &Path, running: &str) -> Self {
         let fresh = !root.join(LAYOUT).exists();
         let mut layout = Self::read(root);
+        if layout.voice.uses_custom_sounds() {
+            layout.voice.custom_sounds = custom_sounds::load(root);
+        }
         if layout.first_version.is_none() {
             let first = yapfast_core::new_tags::first_version(fresh, running);
             if fresh {
@@ -864,5 +1288,89 @@ pub(crate) mod tests {
         let held = Held(lock());
         HOLDING.set(true);
         held
+    }
+}
+
+/// Settings → Advanced → Network, for places where Discord is blocked or
+/// slowed: packets sent before a call's address discovery, as Discord
+/// Drover sends them, and a proxy for Discord's HTTPS and WebSockets. Off
+/// unless turned on; see `yapfast_discord::net`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct Network {
+    pub voice_prime: bool,
+    /// The packets, in hex, each set apart by a comma; none set is
+    /// Drover's `00, 01`.
+    pub prime_packets: Option<String>,
+    /// A packet of the person's own, in hex, sent before those, as
+    /// Drover's `drover-packet.bin`.
+    pub prime_extra: String,
+    /// The pause before discovery, in ms; none set is Drover's 50.
+    pub prime_delay_ms: Option<u32>,
+    /// `http://`, `socks5://` or `socks5h://`, with an optional login;
+    /// empty for none. It takes effect at the next start.
+    pub proxy: String,
+}
+
+impl Network {
+    pub fn packets_text(&self) -> &str {
+        self.prime_packets
+            .as_deref()
+            .unwrap_or(yapfast_core::yapfast_discord::net::DROVER_PACKETS)
+    }
+
+    pub fn delay_ms(&self) -> u32 {
+        let most = yapfast_core::yapfast_discord::net::MOST_DELAY.as_millis() as u32;
+        self.prime_delay_ms
+            .unwrap_or(yapfast_core::yapfast_discord::net::DROVER_DELAY.as_millis() as u32)
+            .min(most)
+    }
+
+    /// What the next call sends before discovery, or why it can't be read.
+    pub fn prime(&self) -> Result<Option<yapfast_core::yapfast_discord::net::Prime>, String> {
+        use yapfast_core::yapfast_discord::net::Prime;
+        if !self.voice_prime {
+            return Ok(None);
+        }
+        let mut packets =
+            Prime::parse_packets(&self.prime_extra).map_err(|error| error.to_string())?;
+        packets
+            .extend(Prime::parse_packets(self.packets_text()).map_err(|error| error.to_string())?);
+        Ok(Some(Prime {
+            packets,
+            delay: Duration::from_millis(u64::from(self.delay_ms())),
+        }))
+    }
+
+    /// The proxy, or why it can't be read; none while the field is empty.
+    pub fn proxy(&self) -> Result<Option<yapfast_core::yapfast_discord::net::Proxy>, String> {
+        if self.proxy.trim().is_empty() {
+            return Ok(None);
+        }
+        yapfast_core::yapfast_discord::net::Proxy::parse(&self.proxy)
+            .map(Some)
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    /// Priming as set now. A setting that can't be read sends nothing.
+    pub fn apply_prime(&self) {
+        let prime = self.prime().unwrap_or_else(|error| {
+            tracing::warn!(%error, "the voice priming packets can't be read; none are sent");
+            None
+        });
+        yapfast_core::yapfast_discord::net::set_prime(prime);
+    }
+
+    /// Both, as Yapfast starts: the proxy before any connection is made.
+    pub fn apply_at_start(&self) {
+        self.apply_prime();
+        let proxy = self.proxy().unwrap_or_else(|error| {
+            tracing::warn!(%error, "the proxy setting can't be read; connecting directly");
+            None
+        });
+        if let Some(proxy) = &proxy {
+            tracing::info!(host = %proxy.host, port = proxy.port, "Discord's connections go through a proxy");
+        }
+        yapfast_core::yapfast_discord::net::set_proxy(proxy);
     }
 }

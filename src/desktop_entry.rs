@@ -18,7 +18,7 @@ use crate::icon::APP_ID;
 
 /// The entry a package installs, whose Exec line names the AppImage instead.
 const ENTRY: &str = include_str!("../packaging/linux/io.github.yapfast.Yapfast.desktop");
-const ICON: &[u8] = include_bytes!("../packaging/icon.svg");
+const ICON: &[u8] = include_bytes!("../assets/icons/app/icon.svg");
 
 /// The AppImage this Yapfast runs from. An AppImage runs from a temporary
 /// mount, APPDIR, and names its file in APPIMAGE. Programs it starts inherit
@@ -138,7 +138,9 @@ pub(crate) fn xdg_home(variable: &str, fallback: &str) -> Option<PathBuf> {
 /// Readable by all, as a package installs it, not the temporary file's 0600.
 pub(crate) fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::{io::Write, os::unix::fs::PermissionsExt};
-    let folder = path.parent().expect("the file is in a folder");
+    let folder = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "desktop entry has no parent")
+    })?;
     std::fs::create_dir_all(folder)?;
     let mut file = tempfile::NamedTempFile::new_in(folder)?;
     file.write_all(contents)?;

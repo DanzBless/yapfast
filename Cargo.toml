@@ -1,6 +1,7 @@
 [package]
 name = "yapfast"
-version = "0.4.1"
+default-run = "DiscordRust"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.100"
 publish = false
@@ -11,9 +12,14 @@ name = "DiscordRust"
 path = "src/main.rs"
 
 [workspace]
-members = ["crates/yapfast-core", "crates/yapfast-discord", "crates/yapfast-iced", "crates/yapfast-iced-kit", "testing/hosts"]
-default-members = ["."]
-exclude = ["vendor/matrix-rtc-livekit", "vendor/webrtc-sys", "vendor/davey", "vendor/deep_filter", "vendor/x264-src", "vendor/ffmpeg-src"]
+members = ["crates/yapfast-core", "crates/yapfast-discord", "crates/yapfast-iced", "crates/yapfast-iced-kit", "crates/yapfast-plugin-api", "crates/yapfast-plugin-host", "crates/yapfast-plugins", "testing/hosts"]
+default-members = [".", "crates/yapfast-plugin-host"]
+exclude = ["vendor/matrix-rtc-livekit", "vendor/webrtc-sys", "vendor/davey", "vendor/deep_filter", "vendor/x264-src", "vendor/ffmpeg-src", "vendor/smithay-clipboard", "pdk"]
+# yapfast-plugin-host links Extism, wasmtime and gix, 17.6 MiB and 11.4 MiB of
+# binary for a helper that only runs while a plugin does. It is a default member
+# because the plugin system is on by default: a build without the helper has the
+# feature and can't run a plugin through it.
+
 resolver = "3"
 
 # Lints beyond Clippy's defaults, for every crate in the workspace. scripts/check
@@ -51,7 +57,7 @@ workspace = true
 [features]
 # The release's features: the window, with Discord. Matrix is optional beside
 # it; scripts/check --matrix checks the builds with Matrix.
-default = ["desktop", "discord"]
+default = ["desktop", "discord", "plugins"]
 matrix = ["yapfast-core/matrix", "yapfast-iced?/matrix"]
 # yapfast-core/default too, though it adds only discord: --workspace selects
 # yapfast-core with its default features, and without them here a plain
@@ -63,14 +69,19 @@ discord = ["yapfast-core/discord", "yapfast-core/default"]
 # links, starting at sign-in, updates, the icon, pasted and copied pictures
 # and keybinds. Without it the program has only the commands that need no
 # window.
-desktop = ["discord", "dep:yapfast-iced", "dep:raw-window-handle", "dep:resvg", "dep:ksni", "dep:zbus", "dep:windows-sys", "dep:windows", "dep:reqwest", "dep:rustls", "dep:sha2", "dep:minisign-verify", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols", "dep:arboard", "dep:image", "dep:tempfile", "dep:wl-clipboard-rs", "dep:x11rb", "dep:futures-util", "dep:winit"]
+desktop = ["discord", "dep:yapfast-iced", "dep:raw-window-handle", "dep:resvg", "dep:ksni", "dep:zbus", "dep:windows-sys", "dep:windows", "dep:reqwest", "dep:rustls", "dep:sha2", "dep:minisign-verify", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols", "dep:arboard", "dep:image", "dep:tempfile", "dep:wl-clipboard-rs", "dep:smithay-clipboard", "dep:x11rb", "dep:futures-util", "dep:winit"]
+# The plugin system, on by default: the registry, the permissions and the
+# network gate, the bridge to the `yapfast-plugins` helper, and the window's
+# plugins and plugin-settings screens. `--no-plugins` turns it off for one run,
+# and a build with the feature off carries none of it.
+plugins = ["yapfast-core/plugins", "yapfast-iced?/plugins"]
 
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 yapfast-core = { path = "crates/yapfast-core", default-features = false }
-yapfast-iced = { path = "crates/yapfast-iced", default-features = false, optional = true }
+yapfast-iced = { path = "crates/yapfast-iced", optional = true }
 # Pictures copied from messages.
 arboard = { version = "3.6", default-features = false, features = ["image-data", "wayland-data-control"], optional = true }
 # Saves pictures pasted as pixels to PNG files to attach, after decoding the
@@ -99,8 +110,9 @@ resvg = { version = "0.49", default-features = false, optional = true }
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"], optional = true }
 # Pasted pictures as their copied bytes, through Wayland's data-control protocol.
 wl-clipboard-rs = { version = "0.9.4", optional = true }
-# Files dropped on the window, which winit doesn't take on Wayland, through a data
-# device on winit's own connection; see src/drop.rs. Already in the tree through winit.
+# Join Iced's Wayland clipboard device to file drops on the window.
+smithay-clipboard = { version = "0.7.3", optional = true }
+# Already in the tree through winit.
 wayland-client = { version = "0.31.15", optional = true }
 wayland-backend = { version = "0.3.17", features = ["client_system"], optional = true }
 # Bringing the window forward when Yapfast starts again, with the token the
@@ -111,15 +123,16 @@ wayland-protocols = { version = "0.32.13", features = ["client", "staging"], opt
 ksni = { version = "0.3.7", default-features = false, features = ["async-io", "blocking"], optional = true }
 # Keybinds in any app: the GlobalShortcuts portal's signals as a stream and
 # XInput 2's raw key events on X11. Both are already in the tree, through
-# zbus and winit. x11rb also reads the X11 clipboard for a paste.
+# zbus and winit. x11rb also reads the X11 clipboard for a paste, and, with
+# its screensaver extension, how long since anyone used the computer.
 futures-util = { workspace = true, optional = true }
-x11rb = { version = "0.13.2", default-features = false, features = ["xinput"], optional = true }
+x11rb = { version = "0.13.2", default-features = false, features = ["screensaver", "xinput"], optional = true }
 
 # The tray icon, giving memory back while the window is closed, the event a
 # later start sets to show the window, the clipboard's files and pictures for
 # a paste, and keybinds' keys. Already in the tree through winit.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Security", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"], optional = true }
 # Keybinds' hook names keys as the window's winit does.
 winit = { version = "0.30.13", default-features = false, optional = true }
 # Toasts, through WinRT, in the version yapfast-core already builds.
@@ -145,12 +158,20 @@ matrix-rtc-livekit = { path = "vendor/matrix-rtc-livekit", features = ["matrix-s
 matrix-rtc-core = { git = "https://github.com/element-hq/matrix-rust-rtc", rev = "5831af899f1e1744c21332613cdc9578a98c604f" }
 matrix-rtc-media = { git = "https://github.com/element-hq/matrix-rust-rtc", rev = "5831af899f1e1744c21332613cdc9578a98c604f" }
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
+# Extism and wasmtime, for the plugin helper only; kept on compatible releases,
+# because the plugin system relies on internals such as how its limiter counts
+# memory.
+extism = { version = "=1.42.0", default-features = false, features = ["register-filesystem"] }
+# Shallow git fetches for plugin installs, in the helper's `fetch` subcommand.
+# reqwest over rustls matches the TLS stack the rest of Yapfast uses.
+gix = { version = "0.91", default-features = false, features = ["blocking-http-transport-reqwest-rust-tls", "revision", "sha1"] }
+sha2 = "0.10"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 
@@ -163,9 +184,12 @@ const_panic = { git = "https://github.com/jplatte/const_panic", rev = "e0b317a9a
 # iced 0.14's renderers with Yapfast's patches; see docs/building.md.
 iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
 iced_wgpu = { path = "vendor/iced_wgpu" }
+cryoglyph = { path = "vendor/cryoglyph" }
 # cosmic-text with a hook for characters no loaded font has; see
 # vendor/cosmic-text/README.yapfast.md.
 cosmic-text = { path = "vendor/cosmic-text" }
+# Keep file drops on the same Wayland device as Iced's clipboard.
+smithay-clipboard = { path = "vendor/smithay-clipboard" }
 
 [profile.dev]
 debug = "line-tables-only"
@@ -190,18 +214,25 @@ opt-level = 3
 [profile.dev.package.rustfft]
 opt-level = 3
 
-# No LTO: on one source, thin LTO grew the Linux binary from 216.5 MiB to
-# 226.6 (zstd 60.8 to 63.1) and the Windows installer from 57.0 MiB to 60.8,
-# by inlining more, for CPU and memory that measured the same. "off", as
-# false still runs LTO within each crate.
+# Thin LTO with one codegen unit per crate. On one source, on Linux, it took
+# the stripped binary from 131.0 MiB to 115.9 (zstd 43.6 to 42.7) and the
+# cold build from 5 min 39 s to 11 min 19 s. Thin LTO with the default 16
+# units had made the binary bigger. No panic = "abort": the catch_unwind
+# guards around theme fonts and sounds need unwinding.
 [profile.release]
-lto = "off"
+codegen-units = 1
+lto = "thin"
 strip = true
 
 # Optimized like release, with symbols and incremental builds: for
-# measurements and profiling. Builds people use stay release.
+# measurements and profiling. Builds people use stay release. LTO and codegen
+# units stay as they were, so local builds stay quick: "off", as false still
+# runs LTO within each crate, and 256 is rustc's default for incremental
+# builds.
 [profile.measure]
 inherits = "release"
+codegen-units = 256
+lto = "off"
 strip = false
 incremental = true
 

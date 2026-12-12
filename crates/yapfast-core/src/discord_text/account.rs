@@ -11,7 +11,7 @@ use super::{
     *,
 };
 use crate::chat::{
-    EventPreview, GiftPreview, InvitePreview, JoinedServer, MemberChange, Muting,
+    self, EventPreview, GiftPreview, InvitePreview, JoinedServer, MemberChange, Muting,
     NotificationChange, NotifyLevel, OAuthGuild, OAuthPreview, RelationshipChange, SearchSort,
     Searched,
 };
@@ -170,6 +170,12 @@ pub(super) fn command(
                     members,
                 });
             });
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::MemberRows { room, first, last }) = command {
+        if let (Ok(discord), Some((guild, channel))) = (discord, discord::parse_room(&room)) {
+            discord.member_rows(guild, channel, first, last);
         }
         return None;
     }
@@ -439,9 +445,14 @@ pub(super) fn command(
         }
         return None;
     }
-    if let Command::Discord(DiscordCommand::Inactive { since, show_idle }) = command {
+    if let Command::Discord(DiscordCommand::Inactive {
+        since,
+        show_idle,
+        idle_after_ms,
+    }) = command
+    {
         if let Ok(discord) = discord {
-            discord.set_inactive(since, show_idle);
+            discord.set_inactive(since, show_idle, idle_after_ms);
         }
         return None;
     }
@@ -592,7 +603,7 @@ pub(super) fn command(
         match discord {
             Ok(discord) => {
                 let events = events.clone();
-                let change = discord.set_status(&status);
+                let change = discord.set_status(status.as_wire());
                 tokio::spawn(async move {
                     let result = change.await.map_err(|error| {
                         tracing::warn!(error = format!("{error:#}"), "could not set the status");
@@ -604,6 +615,40 @@ pub(super) fn command(
             Err(why) => {
                 let _ = events.send(Event::StatusSet(Err(why.into())));
             }
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::CallRegions) = command {
+        match discord {
+            Ok(discord) => {
+                let (discord, events) = (discord.clone(), events.clone());
+                tokio::spawn(async move {
+                    let result = discord
+                        .voice_regions(None)
+                        .await
+                        .map_err(|error| error.to_string());
+                    let _ = events.send(Event::CallRegions(result.map(voice_regions)));
+                });
+            }
+            Err(why) => {
+                let _ = events.send(Event::CallRegions(Err(why.into())));
+            }
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::SetCallRegion { room, region }) = command {
+        if let (Ok(discord), Some((guild, channel))) = (discord, discord::parse_room(&room))
+            && guild == yapfast_discord::ready::PRIVATE
+        {
+            let (discord, events, channel) = (discord.clone(), events.clone(), channel.to_owned());
+            tokio::spawn(async move {
+                if let Err(error) = discord.set_call_region(&channel, &region).await {
+                    let _ = events.send(Event::RoomError {
+                        room,
+                        message: format!("Could not change the call region: {error}"),
+                    });
+                }
+            });
         }
         return None;
     }
@@ -721,6 +766,8 @@ pub(super) fn command(
     if let Command::Discord(DiscordCommand::Threads {
         room,
         query,
+        tags,
+        match_all,
         offset,
     }) = command
     {
@@ -732,7 +779,7 @@ pub(super) fn command(
                 tokio::spawn(async move {
                     let mut starters = vec![];
                     let result = match discord
-                        .threads(&guild, &channel, query.as_deref(), offset)
+                        .threads(&guild, &channel, query.as_deref(), &tags, match_all, offset)
                         .await
                     {
                         Ok(page) => {
@@ -768,6 +815,7 @@ pub(super) fn command(
                     let _ = events.send(Event::Threads {
                         room,
                         query,
+                        tags,
                         offset,
                         result,
                         starters,
@@ -778,6 +826,7 @@ pub(super) fn command(
                 let _ = events.send(Event::Threads {
                     room,
                     query,
+                    tags,
                     offset,
                     result: Err(discord.err().unwrap_or(NOT_DISCORD).into()),
                     starters: vec![],
@@ -851,11 +900,7 @@ pub(super) fn command(
                     let result = async {
                         let mut read = Vec::with_capacity(files.len());
                         for file in files {
-                            let name = file
-                                .path
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default();
+                            let name = file.name;
                             let data = tokio::fs::read(&file.path)
                                 .await
                                 .map_err(|_| format!("Yapfast could not read {name}."))?;
@@ -1056,6 +1101,285 @@ pub(super) fn command(
         });
         return None;
     }
+    if let Command::Discord(DiscordCommand::ReadGroupIcon(path)) = command {
+        let events = events.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                super::own_profile::read_shaped(&path, (512, 512), (128, 128), "a group icon")
+            })
+            .await
+            .map_err(|_| "Could not read the group icon.".to_owned())
+            .and_then(|res| res);
+            let _ = events.send(Event::GroupIconRead(result));
+        });
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::EditGroupDm { room, name, icon }) = command {
+        let discord = match discord {
+            Ok(discord) => discord.clone(),
+            Err(why) => {
+                let _ = events.send(Event::GroupEdited(Err(why.into())));
+                return None;
+            }
+        };
+        let events = events.clone();
+        tokio::spawn(async move {
+            let channel = discord::parse_room(&room).map(|(_, channel)| channel.to_owned());
+            let result = match channel {
+                Some(channel) => {
+                    let encoded = icon.map(|picked| {
+                        super::own_profile::picture(&picked)
+                            .as_str()
+                            .map(str::to_owned)
+                    });
+                    discord
+                        .edit_group_dm(
+                            &channel,
+                            name.as_deref(),
+                            encoded.as_ref().map(|opt| opt.as_deref()),
+                        )
+                        .await
+                        .map_err(|error| {
+                            tracing::warn!(error = format!("{error:#}"), "could not edit group DM");
+                            format!("Could not update the group: {error}")
+                        })
+                }
+                None => Err(NOT_DISCORD.to_owned()),
+            };
+            let _ = events.send(Event::GroupEdited(result));
+        });
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::DiscoverServers {
+        category,
+        query,
+        offset,
+    }) = command
+    {
+        let discord = match discord {
+            Ok(discord) => discord.clone(),
+            Err(why) => {
+                let _ = events.send(Event::DiscoverLoaded {
+                    category,
+                    query,
+                    offset,
+                    result: Err(why.into()),
+                });
+                return None;
+            }
+        };
+        let events = events.clone();
+        tokio::spawn(async move {
+            let result = discord
+                .discover_servers(category, &query, 24, offset)
+                .await
+                .map(|page| crate::chat::DiscoveryPage {
+                    total: page.total,
+                    guilds: page
+                        .guilds
+                        .into_iter()
+                        .map(|guild| crate::chat::DiscoverableServer {
+                            id: guild.id,
+                            name: guild.name,
+                            description: guild.description,
+                            icon: guild.icon,
+                            splash: guild.splash,
+                            members: guild.members,
+                            online: guild.online,
+                            vanity_url: guild.vanity_url,
+                            verified: guild.verified,
+                            partnered: guild.partnered,
+                        })
+                        .collect(),
+                })
+                .map_err(|error| {
+                    tracing::warn!(
+                        error = format!("{error:#}"),
+                        "could not load server discovery"
+                    );
+                    format!("Could not load discoverable servers: {error}")
+                });
+            let _ = events.send(Event::DiscoverLoaded {
+                category,
+                query,
+                offset,
+                result,
+            });
+        });
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::ReadServerCreateIcon(path)) = command {
+        let events = events.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                super::own_profile::read_shaped(&path, (512, 512), (128, 128), "a server icon")
+            })
+            .await
+            .map_err(|_| "Could not read the server icon.".to_owned())
+            .and_then(|res| res);
+            let _ = events.send(Event::ServerCreateIconRead(result));
+        });
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::CreateServer { name, icon }) = command {
+        let discord = match discord {
+            Ok(discord) => discord.clone(),
+            Err(why) => {
+                let _ = events.send(Event::ServerCreated(Err(why.into())));
+                return None;
+            }
+        };
+        let events = events.clone();
+        tokio::spawn(async move {
+            let encoded = icon.and_then(|picked| {
+                super::own_profile::picture(&Some(picked))
+                    .as_str()
+                    .map(str::to_owned)
+            });
+            let result = discord
+                .create_server(&name, encoded.as_deref())
+                .await
+                .map_err(|error| {
+                    tracing::warn!(error = format!("{error:#}"), "could not create server");
+                    format!("Could not create the server: {error}")
+                });
+            let _ = events.send(Event::ServerCreated(result));
+        });
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::StartVoiceRecording { room, device }) = command {
+        if let Err(error) = crate::voice_recorder::start(room, device, events.clone()) {
+            tracing::warn!(
+                error = format!("{error:#}"),
+                "could not start voice recording"
+            );
+            let _ = events.send(Event::VoiceRecordingEnded(Err(format!(
+                "Could not start recording: {error}"
+            ))));
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::CancelVoiceRecording) = command {
+        tokio::task::spawn_blocking(crate::voice_recorder::cancel);
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::SendVoiceRecording {
+        room,
+        reply_to,
+        reply_ping,
+    }) = command
+    {
+        let discord = match discord {
+            Ok(discord) => discord.clone(),
+            Err(why) => {
+                tokio::task::spawn_blocking(crate::voice_recorder::cancel);
+                let _ = events.send(Event::VoiceRecordingEnded(Err(why.into())));
+                return None;
+            }
+        };
+        let events = events.clone();
+        tokio::spawn(async move {
+            let parsed = discord::parse_room(&room)
+                .map(|(guild, channel)| (guild.to_owned(), channel.to_owned()));
+            let room_for_finish = room.clone();
+            let recorded = tokio::task::spawn_blocking(move || {
+                crate::voice_recorder::finish(&room_for_finish)
+            })
+            .await
+            .map_err(|_| "Voice recording failed.".to_owned())
+            .and_then(|res| res.map_err(|error| format!("Could not finish recording: {error}")));
+            let result = match (parsed, recorded) {
+                (Some((guild, channel)), Ok(recorded)) => {
+                    let nonce = yapfast_discord::message::nonce();
+                    let reply_id = reply_to.as_deref().and_then(|item| item.strip_prefix("d:"));
+                    let options = yapfast_discord::api::Sending {
+                        nonce: &nonce,
+                        reply: reply_id,
+                        ping_reply: reply_ping,
+                        silent: false,
+                    };
+                    discord
+                        .send_voice_message(
+                            &guild,
+                            &channel,
+                            recorded.ogg,
+                            recorded.duration_secs,
+                            &recorded.waveform,
+                            options,
+                        )
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| {
+                            tracing::warn!(
+                                error = format!("{error:#}"),
+                                "could not send voice message"
+                            );
+                            format!("Could not send voice message: {error}")
+                        })
+                }
+                (None, _) => Err(NOT_DISCORD.to_owned()),
+                (_, Err(error)) => Err(error),
+            };
+            let _ = events.send(Event::VoiceRecordingEnded(result));
+        });
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::RemoveFromGroup { room, user }) = command {
+        let discord = match discord {
+            Ok(discord) => discord.clone(),
+            Err(why) => {
+                let _ = events.send(Event::PersonSaved(Err(why.into())));
+                return None;
+            }
+        };
+        let events = events.clone();
+        tokio::spawn(async move {
+            let result = match discord::parse_room(&room) {
+                Some((_, channel)) => {
+                    discord
+                        .remove_from_group(channel, &user)
+                        .await
+                        .map_err(|error| {
+                            tracing::warn!(
+                                error = format!("{error:#}"),
+                                "could not remove member from group DM"
+                            );
+                            format!("Could not remove them from the group: {error}")
+                        })
+                }
+                None => Err(NOT_DISCORD.to_owned()),
+            };
+            let _ = events.send(Event::PersonSaved(result));
+        });
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::TransferGroupOwnership { room, user }) = command {
+        let discord = match discord {
+            Ok(discord) => discord.clone(),
+            Err(why) => {
+                let _ = events.send(Event::PersonSaved(Err(why.into())));
+                return None;
+            }
+        };
+        let events = events.clone();
+        tokio::spawn(async move {
+            let result = match discord::parse_room(&room) {
+                Some((_, channel)) => discord
+                    .transfer_group_ownership(channel, &user)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(
+                            error = format!("{error:#}"),
+                            "could not transfer group DM ownership"
+                        );
+                        format!("Could not transfer group ownership: {error}")
+                    }),
+                None => Err(NOT_DISCORD.to_owned()),
+            };
+            let _ = events.send(Event::PersonSaved(result));
+        });
+        return None;
+    }
     if let Command::Discord(DiscordCommand::CreateInvite {
         room,
         max_age,
@@ -1189,6 +1513,129 @@ pub(super) fn command(
             (discord, _) => {
                 let _ = events.send(Event::ServerJoined {
                     code,
+                    result: Err(discord.err().unwrap_or(NOT_DISCORD).into()),
+                });
+            }
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::LoadOnboarding {
+        server,
+        prompts,
+        verification,
+    }) = command
+    {
+        let guild = discord::parse_server(&server).map(str::to_owned);
+        match (discord, guild) {
+            (Ok(discord), Some(guild)) => {
+                let (discord, events) = (discord.clone(), events.clone());
+                tokio::spawn(async move {
+                    let result: Result<chat::OnboardingData, String> = async {
+                        let mut data = chat::OnboardingData::default();
+                        if prompts {
+                            let loaded = discord
+                                .guild_onboarding(&guild)
+                                .await
+                                .map_err(|error| format!("Couldn't load onboarding: {error}"))?;
+                            data.responses = loaded.responses;
+                            data.prompts = loaded
+                                .prompts
+                                .into_iter()
+                                .map(|prompt| chat::OnboardingPrompt {
+                                    id: prompt.id,
+                                    title: prompt.title,
+                                    single_select: prompt.single_select,
+                                    required: prompt.required,
+                                    in_onboarding: prompt.in_onboarding,
+                                    options: prompt
+                                        .options
+                                        .into_iter()
+                                        .map(|option| chat::OnboardingOption {
+                                            id: option.id,
+                                            title: option.title,
+                                            description: option.description,
+                                            emoji: option.emoji.as_ref().map(discord::shown_emoji),
+                                        })
+                                        .collect(),
+                                })
+                                .collect();
+                        }
+                        if verification {
+                            let form = discord
+                                .member_verification(&guild)
+                                .await
+                                .map_err(|error| format!("Couldn't load server rules: {error}"))?;
+                            data.verification = Some(to_chat_verification(form));
+                        }
+                        Ok(data)
+                    }
+                    .await;
+                    let _ = events.send(Event::OnboardingLoaded { server, result });
+                });
+            }
+            (discord, _) => {
+                let _ = events.send(Event::OnboardingLoaded {
+                    server,
+                    result: Err(discord.err().unwrap_or(NOT_DISCORD).into()),
+                });
+            }
+        }
+        return None;
+    }
+    if let Command::Discord(DiscordCommand::SubmitOnboarding {
+        server,
+        onboarding,
+        verification,
+    }) = command
+    {
+        let guild = discord::parse_server(&server).map(str::to_owned);
+        match (discord, guild) {
+            (Ok(discord), Some(guild)) => {
+                let (discord, events) = (discord.clone(), events.clone());
+                tokio::spawn(async move {
+                    let result: Result<(), String> = async {
+                        if let Some(submission) = onboarding {
+                            let prompts_seen = submission.prompts_seen.into_iter().collect();
+                            let responses_seen = submission.responses_seen.into_iter().collect();
+                            discord
+                                .submit_onboarding(
+                                    &guild,
+                                    &submission.responses,
+                                    &prompts_seen,
+                                    &responses_seen,
+                                    submission.update,
+                                )
+                                .await
+                                .map_err(|error| {
+                                    format!("Couldn't save onboarding answers: {error}")
+                                })?;
+                        }
+                        if let Some(form) = verification {
+                            let fields: Vec<_> = form
+                                .fields
+                                .into_iter()
+                                .map(to_discord_verification_field)
+                                .collect();
+                            discord
+                                .submit_member_verification(
+                                    &guild,
+                                    form.version.as_deref(),
+                                    &fields,
+                                )
+                                .await
+                                .map_err(|error| {
+                                    format!("Couldn't submit server verification: {error}")
+                                })?;
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    let _ = events.send(Event::OnboardingSubmitted { server, result });
+                });
+            }
+            (discord, _) => {
+                let _ = events.send(Event::OnboardingSubmitted {
+                    server,
                     result: Err(discord.err().unwrap_or(NOT_DISCORD).into()),
                 });
             }
@@ -1415,6 +1862,10 @@ pub(super) fn command(
         leave(command, discord, events);
         return None;
     }
+    if let Command::Discord(DiscordCommand::SetServerPrivacy { server, privacy }) = command {
+        set_server_privacy(server, privacy, discord, events);
+        return None;
+    }
     if let Command::Discord(
         command @ (DiscordCommand::CreateChannel { .. }
         | DiscordCommand::ChannelSettings { .. }
@@ -1507,6 +1958,60 @@ fn leave(
     });
 }
 
+/// Saves a Discord server's privacy settings, answering with
+/// [`Event::ServerPrivacySaved`].
+fn set_server_privacy(
+    server: String,
+    privacy: crate::chat::ServerPrivacy,
+    discord: Result<&Discord, &str>,
+    events: &UnboundedSender<Event>,
+) {
+    let guild = discord::parse_server(&server).map(str::to_owned);
+    let (discord, guild) = match (discord, guild) {
+        (Ok(discord), Some(guild)) => (discord.clone(), guild),
+        (discord, _) => {
+            let _ = events.send(Event::ServerPrivacySaved {
+                server,
+                result: Err(discord.err().unwrap_or(NOT_DISCORD).into()),
+            });
+            return;
+        }
+    };
+    let events = events.clone();
+    tokio::spawn(async move {
+        let settings = yapfast_discord::settings::ServerPrivacy {
+            direct_messages: privacy.direct_messages,
+            message_requests: privacy.message_requests,
+            activity_status: privacy.activity_status,
+            activity_joining: privacy.activity_joining,
+        };
+        let result = discord
+            .set_server_privacy(&guild, settings)
+            .await
+            .map_err(|error| {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    guild,
+                    "could not save server privacy settings"
+                );
+                format!("Couldn't save privacy settings: {error}")
+            });
+        let _ = events.send(Event::ServerPrivacySaved { server, result });
+    });
+}
+
+fn voice_regions(
+    regions: Vec<yapfast_discord::service::VoiceRegion>,
+) -> Vec<crate::chat::VoiceRegion> {
+    regions
+        .into_iter()
+        .map(|region| crate::chat::VoiceRegion {
+            id: region.id,
+            name: region.name,
+        })
+        .collect()
+}
+
 fn manage_channel(
     command: DiscordCommand,
     discord: Result<&Discord, &str>,
@@ -1517,7 +2022,7 @@ fn manage_channel(
         Ok(discord) => discord.clone(),
         Err(why) => {
             let _ = events.send(match command {
-                DiscordCommand::ChannelSettings { room } => Event::ChannelLoaded {
+                DiscordCommand::ChannelSettings { room, .. } => Event::ChannelLoaded {
                     room,
                     result: Err(why.into()),
                 },
@@ -1533,21 +2038,35 @@ fn manage_channel(
         topic: settings.topic.clone(),
         slowmode: settings.slowmode,
         nsfw: settings.nsfw,
+        rtc_region: settings.rtc_region.clone(),
     };
     tokio::spawn(async move {
         let (result, what) = match command {
-            DiscordCommand::ChannelSettings { room } => {
-                let result = match channel(&room) {
-                    Some(id) => discord
-                        .channel_settings(&id)
-                        .await
-                        .map(|known| ChannelSettings {
+            DiscordCommand::ChannelSettings { room, voice } => {
+                let result = match discord::parse_room(&room) {
+                    Some((guild, id)) => async {
+                        let regions = async {
+                            if voice {
+                                discord.voice_regions(Some(guild)).await
+                            } else {
+                                Ok(Vec::new())
+                            }
+                        };
+                        let (known, regions) = tokio::join!(discord.channel_settings(id), regions);
+                        let known = known?;
+                        let voice_regions_unavailable = regions.is_err();
+                        Ok::<_, anyhow::Error>(ChannelSettings {
                             name: known.name,
                             topic: known.topic,
                             slowmode: known.slowmode,
                             nsfw: known.nsfw,
+                            rtc_region: known.rtc_region,
+                            voice_regions: voice_regions(regions.unwrap_or_default()).into(),
+                            voice_regions_unavailable,
                         })
-                        .map_err(|error| format!("Couldn't load the channel: {error}")),
+                    }
+                    .await
+                    .map_err(|error| format!("Couldn't load the channel: {error}")),
                     None => Err(NOT_DISCORD.into()),
                 };
                 let _ = events.send(Event::ChannelLoaded { room, result });
@@ -1589,12 +2108,18 @@ fn manage_channel(
                 room,
                 kind,
                 settings: chosen,
+                change_region,
             } => {
                 let chosen = settings(&chosen);
                 let result = match channel(&room) {
                     Some(id) => discord
                         .stepping_up(|| {
-                            discord.edit_channel(&id, kind == ChannelKind::Text, &chosen)
+                            discord.edit_channel(
+                                &id,
+                                kind == ChannelKind::Text,
+                                &chosen,
+                                change_region,
+                            )
                         })
                         .await
                         .map(|()| None),
@@ -1994,6 +2519,8 @@ pub(super) fn emojis(emojis: yapfast_discord::frecency::Emojis) -> crate::chat::
         favorites: emojis.favorites,
         used: emojis.used.map(places_used),
         reactions: emojis.reactions.map(places_used),
+        sticker_favorites: emojis.sticker_favorites,
+        stickers_used: emojis.stickers_used.map(places_used),
     }
 }
 
@@ -2118,3 +2645,59 @@ async fn activity_feed(discord: Discord, events: UnboundedSender<Event>) {
 const FEED_WAIT_MS: u64 = 5 * 60 * 1000;
 /// The least wait however Discord answers, in milliseconds.
 const FEED_LEAST_WAIT_MS: u64 = 60 * 1000;
+
+fn to_chat_verification(
+    form: yapfast_discord::onboarding::VerificationForm,
+) -> chat::VerificationForm {
+    use yapfast_discord::onboarding::{VerificationKind as DKind, VerificationResponse as DResp};
+    chat::VerificationForm {
+        version: form.version,
+        description: form.description,
+        fields: form
+            .fields
+            .into_iter()
+            .map(|field| chat::VerificationField {
+                kind: match field.kind {
+                    DKind::Terms => chat::VerificationKind::Terms,
+                    DKind::TextInput => chat::VerificationKind::TextInput,
+                    DKind::Paragraph => chat::VerificationKind::Paragraph,
+                    DKind::MultipleChoice => chat::VerificationKind::MultipleChoice,
+                    DKind::Other(other) => chat::VerificationKind::Other(other),
+                },
+                label: field.label,
+                required: field.required,
+                values: field.values,
+                choices: field.choices,
+                answer: field.response.map(|response| match response {
+                    DResp::Terms(agreed) => chat::VerificationAnswer::Terms(agreed),
+                    DResp::Text(text) => chat::VerificationAnswer::Text(text),
+                    DResp::Choice(choice) => chat::VerificationAnswer::Choice(choice),
+                }),
+            })
+            .collect(),
+    }
+}
+
+fn to_discord_verification_field(
+    field: chat::VerificationField,
+) -> yapfast_discord::onboarding::VerificationField {
+    use yapfast_discord::onboarding::{VerificationKind as DKind, VerificationResponse as DResp};
+    yapfast_discord::onboarding::VerificationField {
+        kind: match field.kind {
+            chat::VerificationKind::Terms => DKind::Terms,
+            chat::VerificationKind::TextInput => DKind::TextInput,
+            chat::VerificationKind::Paragraph => DKind::Paragraph,
+            chat::VerificationKind::MultipleChoice => DKind::MultipleChoice,
+            chat::VerificationKind::Other(other) => DKind::Other(other),
+        },
+        label: field.label,
+        required: field.required,
+        values: field.values,
+        choices: field.choices,
+        response: field.answer.map(|answer| match answer {
+            chat::VerificationAnswer::Terms(agreed) => DResp::Terms(agreed),
+            chat::VerificationAnswer::Text(text) => DResp::Text(text),
+            chat::VerificationAnswer::Choice(choice) => DResp::Choice(choice),
+        }),
+    }
+}

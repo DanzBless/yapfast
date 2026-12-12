@@ -149,7 +149,7 @@ pub fn app_card<'a>(
                 );
                 let look = Look {
                     size: crate::message::text_size(ctx),
-                    line_height: crate::timeline::LINE_HEIGHT,
+                    line_height: crate::message::line_height(ctx),
                     ink: theme.text,
                 };
                 let mut line =
@@ -168,7 +168,8 @@ pub fn app_card<'a>(
                                 )
                                 .fit(Fit::Cover)
                                 .radius(PICTURE_RADIUS)
-                                .covered(attachments::covered(ctx, message, at)),
+                                .covered(attachments::covered(ctx, message, at))
+                                .worded(attachments::cover_words(ctx, message)),
                             );
                             line = line.push(attachments::pressed(ctx, index, message, at, shot));
                         }

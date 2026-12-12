@@ -233,6 +233,19 @@ fn discord_server() -> Application {
     app
 }
 
+/// The Discord server fixture with Alice's Mods role holding these permissions.
+#[cfg(feature = "discord")]
+fn discord_server_granting(bits: u64) -> Application {
+    let mut app = discord_server();
+    change_server(&mut app, |server| {
+        server.put_role(
+            &serde_json::json!({"id": "20", "name": "Mods", "position": 2,
+                                "permissions": bits.to_string()}),
+        );
+    });
+    app
+}
+
 /// `app`'s Discord snapshot again, with its first server changed by `change`.
 #[cfg(feature = "discord")]
 fn change_server(app: &mut Application, change: impl FnOnce(&mut yapfast_discord::ready::Server)) {
@@ -288,6 +301,8 @@ mod channel_settings;
 #[cfg(feature = "discord")]
 mod commands;
 mod composer;
+#[cfg(feature = "discord")]
+mod connected_apps;
 mod direct_messages;
 mod discord_account;
 #[cfg(feature = "discord")]
@@ -303,10 +318,30 @@ mod menus;
 mod moderation;
 mod navigation;
 #[cfg(feature = "discord")]
+mod onboarding;
+#[cfg(feature = "discord")]
 mod ownership;
 #[cfg(feature = "discord")]
 mod people;
 mod pickers;
+#[cfg(all(feature = "plugins", feature = "discord"))]
+mod plugins_flicker;
+#[cfg(all(feature = "plugins", feature = "discord"))]
+mod plugins_keys;
+#[cfg(all(feature = "plugins", feature = "discord"))]
+mod plugins_more;
+#[cfg(all(feature = "plugins", feature = "discord"))]
+mod plugins_panes;
+#[cfg(all(feature = "plugins", feature = "discord"))]
+mod plugins_privacy;
+#[cfg(all(feature = "plugins", feature = "discord"))]
+mod plugins_r19;
+#[cfg(all(feature = "plugins", feature = "discord"))]
+mod plugins_r20;
+#[cfg(all(feature = "plugins", feature = "discord"))]
+mod plugins_r21;
+#[cfg(all(feature = "plugins", feature = "discord"))]
+mod plugins_sounds;
 mod polls;
 #[cfg(feature = "discord")]
 mod profile_editor;

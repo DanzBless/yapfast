@@ -1,25 +1,26 @@
-1 ICON "yapfast.ico"
+// Discord Rust's icon, which Explorer shows for DiscordRust.exe and its shortcuts, and the
+// window loads by its number (src/icon.rs).
+1 ICON "../../assets/icons/app/yapfast.ico"
 
+// Windows displays FileDescription in the Task Manager Processes tab.
 1 VERSIONINFO
-FILEVERSION 0,4,1,0
-PRODUCTVERSION 0,4,1,0
-FILEOS 0x40004
-FILETYPE 0x1
-{
-  BLOCK "StringFileInfo"
-  {
-    BLOCK "040904B0"
-    {
-      VALUE "FileDescription", "Discord Rust"
-      VALUE "ProductName", "Discord Rust"
-      VALUE "ProductVersion", "0.4.1"
-      VALUE "FileVersion", "0.4.1"
-      VALUE "InternalName", "DiscordRust"
-      VALUE "OriginalFilename", "DiscordRust.exe"
-    }
-  }
-  BLOCK "VarFileInfo"
-  {
-    VALUE "Translation", 0x0409, 1200
-  }
-}
+FILEVERSION @VERSION_NUMBERS@
+PRODUCTVERSION @VERSION_NUMBERS@
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Discord Rust\0"
+            VALUE "FileVersion", "@VERSION_STRING@\0"
+            VALUE "ProductName", "Discord Rust\0"
+            VALUE "ProductVersion", "@VERSION_STRING@\0"
+            VALUE "InternalName", "DiscordRust\0"
+            VALUE "OriginalFilename", "DiscordRust.exe\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

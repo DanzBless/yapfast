@@ -15,7 +15,7 @@ use iced::{
 };
 use yapfast_core::{
     application::{Action, AppState, ClearAfter},
-    chat::{Activities, DiscordAccount, Presence},
+    chat::{AccountPresence, Activities, DiscordAccount},
 };
 
 use crate::{
@@ -45,16 +45,20 @@ const FLYOUT_GAP: f32 = 4.0;
 pub const FIELD: &str = "status-text";
 /// What Clear After offers, as minutes where it's a time.
 const CLEAR: [&str; 5] = ["Never", "30 min", "1 hour", "4 hours", "Today"];
-/// Discord's statuses: its key, name and what it means.
-const STATUSES: [(&str, &str, &str); 4] = [
-    ("online", "Online", ""),
-    ("idle", "Idle", ""),
+/// Discord's statuses, their labels and descriptions.
+const STATUSES: [(AccountPresence, &str, &str); 4] = [
+    (AccountPresence::Online, "Online", ""),
+    (AccountPresence::Idle, "Idle", ""),
     (
-        "dnd",
+        AccountPresence::DoNotDisturb,
         "Do Not Disturb",
         "You won't get message notifications.",
     ),
-    ("invisible", "Invisible", "You'll appear offline."),
+    (
+        AccountPresence::Invisible,
+        "Invisible",
+        "You'll appear offline.",
+    ),
 ];
 
 #[derive(Clone, Debug)]
@@ -72,7 +76,7 @@ pub enum Event {
     /// Manage Accounts at the foot of that list, or the Switch Accounts row
     /// pressed, as in Discord's client: its dialog opens.
     Manage,
-    Choose(&'static str),
+    Choose(AccountPresence),
     EditProfile,
     CustomStatus,
     CopyId,
@@ -154,6 +158,25 @@ impl Status {
     /// What's done in the popover and the dialog; User Settings and the
     /// emoji's button are the root's (`App::status_event`).
     pub fn update(&mut self, event: Event, cx: &mut Cx<'_>) -> Task<Message> {
+        let before = self.popover_shape();
+        let task = self.update_inner(event, cx);
+        if self.popover_shape() != before {
+            // The popover opened, closed, or grew or shrank in place over
+            // the account card: a few frames redraw the window whole, so
+            // none of where it was drawn before stays on screen.
+            iced_tiny_skia::redraw_whole(3);
+        }
+        task
+    }
+
+    /// Whether the popover is open, its statuses listed and its accounts.
+    fn popover_shape(&self) -> Option<(bool, bool)> {
+        self.popover
+            .as_ref()
+            .map(|popover| (popover.expanded, popover.switching))
+    }
+
+    fn update_inner(&mut self, event: Event, cx: &mut Cx<'_>) -> Task<Message> {
         match event {
             Event::Toggle => {
                 if self.popover.take().is_none() {
@@ -184,7 +207,7 @@ impl Status {
             }
             Event::Choose(status) => {
                 self.popover = None;
-                cx.dispatch(Action::SetStatus(status.to_owned()));
+                cx.dispatch(Action::SetStatus(status));
             }
             Event::EditProfile => {
                 self.popover = None;
@@ -301,7 +324,7 @@ impl<'a> View<'a> {
         );
         let card = self.cx.profiles.account.as_ref().map(|(_, shown)| shown);
         let header = self.popover_header(card, &inks);
-        let status = state.discord_presence.as_deref().unwrap_or("online");
+        let status = state.discord_presence.unwrap_or_default();
         let mut header = column![header];
         // Its badges, in Discord's pills.
         if let Some(shown) = card.filter(|shown| {
@@ -320,10 +343,13 @@ impl<'a> View<'a> {
         });
         let custom = state.custom_status.is_some();
         if custom {
-            body = body.push(self.cx.status_line(
-                &account.status,
-                StatusInk::under_name(self.cx.look.theme, 1.0),
-            ));
+            // A status of emoji alone shows big, as the profile card's.
+            let ink = if crate::profile::body::emoji_alone(&account.status) {
+                StatusInk::words(29.0, crate::fonts::REGULAR, theme.text)
+            } else {
+                StatusInk::under_name(self.cx.look.theme, 1.0)
+            };
+            body = body.push(self.cx.status_line(&account.status, ink));
         }
         if !popover.cards.is_empty() {
             for activity in &popover.cards {
@@ -584,8 +610,8 @@ impl<'a> View<'a> {
             )
             .padding(4),
         ];
-        let status = state.discord_presence.as_deref().unwrap_or("online");
-        if let Some(dot) = self.cx.mark(Mark::Dot(presence(status), rgb(ring))) {
+        let status = state.discord_presence.unwrap_or_default();
+        if let Some(dot) = self.cx.mark(Mark::Dot(status.indicator(), rgb(ring))) {
             face = face.push(placed(Pic::square(dot, DOT), 66.0, 65.0));
         }
         let mut name = row![match card {
@@ -622,7 +648,7 @@ impl<'a> View<'a> {
         stack![
             Space::new().width(Length::Fill).height(156),
             banner,
-            placed(face, 12.0, 36.0),
+            placed(account.viewable_avatar(face), 12.0, 36.0),
             placed(
                 container(name).height(24).align_y(Alignment::Center),
                 16.0,
@@ -677,14 +703,17 @@ impl<'a> View<'a> {
     }
 
     /// The status as it is, which shows the others to choose.
-    fn status_row(self, status: &str, expanded: bool) -> Element<'a, Message> {
+    fn status_row(self, status: AccountPresence, expanded: bool) -> Element<'a, Message> {
         let theme = self.cx.look.theme;
         let name = STATUSES
             .iter()
             .find(|(key, ..)| *key == status)
             .map_or("Online", |(_, name, _)| name);
         let mut line = row![].spacing(8).align_y(Alignment::Center);
-        if let Some(dot) = self.cx.mark(Mark::Dot(presence(status), rgb(theme.raised))) {
+        if let Some(dot) = self
+            .cx
+            .mark(Mark::Dot(status.indicator(), rgb(theme.raised)))
+        {
             line = line.push(Pic::square(dot, 16.0));
         }
         line = line
@@ -721,7 +750,7 @@ impl<'a> View<'a> {
     /// tick on the one chosen.
     fn status_option(
         self,
-        key: &'static str,
+        key: AccountPresence,
         name: &'a str,
         note: &'a str,
         checked: bool,
@@ -739,7 +768,7 @@ impl<'a> View<'a> {
             words = words.push(text(note).size(12).color(theme.muted));
         }
         let mut line = row![].spacing(10).align_y(Alignment::Center);
-        if let Some(dot) = self.cx.mark(Mark::Dot(presence(key), rgb(theme.raised))) {
+        if let Some(dot) = self.cx.mark(Mark::Dot(key.indicator(), rgb(theme.raised))) {
             line = line.push(Pic::square(dot, 16.0));
         }
         line = line.push(words);
@@ -844,16 +873,6 @@ impl<'a> View<'a> {
         }));
         let width = DIALOG.min(self.cx.look.window.width - 48.0);
         Some(dialog(theme, body.into(), width, message(Event::Cancel)))
-    }
-}
-
-/// The dot for a Discord status's key.
-fn presence(key: &str) -> Presence {
-    match key {
-        "idle" => Presence::Idle,
-        "dnd" => Presence::DoNotDisturb,
-        "invisible" => Presence::Offline,
-        _ => Presence::Online,
     }
 }
 

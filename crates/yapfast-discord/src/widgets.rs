@@ -34,6 +34,11 @@ pub struct WidgetGame {
     pub name: String,
     /// The address of its picture, once [`name_games`] has it.
     pub icon: Option<String>,
+    /// How they play it, as a Favorite Game and Games in Rotation show it
+    /// under its name: Discord's words, such as `intermediate`,
+    /// `obsessed` and `looking_for_tips`.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// A game as `GET /games` describes it.
@@ -41,7 +46,7 @@ pub struct WidgetGame {
 pub struct Game {
     pub id: String,
     pub name: String,
-    /// The address of its icon, else of its cover.
+    /// The address of its cover, else of its icon.
     pub icon: Option<String>,
 }
 
@@ -83,6 +88,13 @@ fn widget(value: &Value) -> Option<Widget> {
                     .map(str::to_owned),
                 name: UNKNOWN_GAME.to_owned(),
                 icon: None,
+                tags: game["tags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
             })
         })
         .collect();
@@ -106,8 +118,8 @@ pub fn parse_games(value: &Value) -> Vec<Game> {
             Some(Game {
                 id: id.to_owned(),
                 name: game["name"].as_str().unwrap_or(UNKNOWN_GAME).to_owned(),
-                icon: game_picture(id, &media["icon"])
-                    .or_else(|| game_picture(id, &media["cover"])),
+                icon: game_picture(id, &media["cover"])
+                    .or_else(|| game_picture(id, &media["icon"])),
             })
         })
         .collect()
@@ -164,7 +176,7 @@ mod tests {
     fn game_lists_are_read_as_the_client_reads_them() {
         let profile = json!({"widgets": [
             {"id": "w1", "data": {"type": "favorite_games", "games": [
-                {"game_id": "10", "comment": "The best", "tags": ["rpg"]},
+                {"game_id": "10", "comment": "The best", "tags": ["expert", "open_to_teach"]},
             ]}},
             {"id": "w2", "data": {"type": "current_games", "games": [
                 {"game_id": "11", "comment": ""},
@@ -188,6 +200,7 @@ mod tests {
         assert!(widgets.iter().all(|widget| widget.lists_games));
         assert_eq!(widgets[0].games[0].id, "10");
         assert_eq!(widgets[0].games[0].comment.as_deref(), Some("The best"));
+        assert_eq!(widgets[0].games[0].tags, ["expert", "open_to_teach"]);
         let rotation: Vec<_> = widgets[1].games.iter().map(|game| &game.id).collect();
         assert_eq!(rotation, ["11", "12"], "a game listed twice shows once");
         assert_eq!(widgets[1].games[0].comment, None);
@@ -229,21 +242,31 @@ mod tests {
                 "cover": {"type": "url", "value": "https://cdn.discordapp.com/x.png"},
             }},
             {"id": "12", "name": "Bare Game"},
+            {"id": "13", "name": "Icon Only", "media": {
+                "icon": {"type": "hash", "value": "ic"},
+            }},
             {"name": "No id"},
         ]));
-        assert_eq!(games.len(), 3);
+        assert_eq!(games.len(), 4);
         assert!(
             games[0]
                 .icon
                 .as_deref()
                 .unwrap()
-                .contains("/app-icons/10/ic.png")
+                .contains("/app-icons/10/co.png")
         );
         assert_eq!(
             games[1].icon.as_deref(),
             Some("https://cdn.discordapp.com/x.png")
         );
         assert_eq!(games[2].icon, None);
+        assert!(
+            games[3]
+                .icon
+                .as_deref()
+                .unwrap()
+                .contains("/app-icons/13/ic.png")
+        );
 
         let mut widgets = parse(&json!({"widgets": [
             {"data": {"type": "played_games", "games": [{"game_id": "12"}, {"game_id": "99"}]}},

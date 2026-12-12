@@ -7,7 +7,10 @@ use yapfast_discord::{
     ready::Deletes,
 };
 
-use std::sync::Mutex;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use crate::chat::SendOptions;
 
@@ -31,6 +34,7 @@ pub(super) struct Pending {
     /// Files sent with it.
     pub(super) files: Vec<PendingFile>,
     pub(super) failed: bool,
+    pub(super) upload_percent: u8,
 }
 
 pub(super) struct PendingFile {
@@ -161,6 +165,10 @@ pub struct OpenChannel {
     /// and show again when the window reaches them or on returning to the
     /// present, without asking Discord again.
     pub(super) latest: Option<Run>,
+    /// The window is the oldest of the messages that showed, cut from those
+    /// after it as it was scrolled up: it runs straight into
+    /// [`Self::latest`], and goes back with them ([`Self::rejoin`]).
+    cut: bool,
     pub(super) pending: Vec<Pending>,
     /// Nonces of messages sent from here, which keep their row as they arrive.
     pub(super) sent: HashSet<String>,
@@ -260,6 +268,7 @@ impl OpenChannel {
             members_of: channel.to_owned(),
             shown: Run::default(),
             latest: None,
+            cut: false,
             pending: Vec::new(),
             sent: HashSet::new(),
             deleted: HashSet::new(),
@@ -316,7 +325,11 @@ impl OpenChannel {
     /// Its latest page is still to come, so messages newer than those it
     /// kept may be missing. Offline, what's kept is all there is for now.
     pub(super) fn latest_due(&self, discord: &Discord) -> bool {
-        !self.synced && !matches!(discord.snapshots().borrow().status, Status::Offline(_))
+        !self.synced
+            && !matches!(
+                discord.snapshots().borrow().status,
+                Status::Offline(_) | Status::Stopped { .. }
+            )
     }
 
     /// Live events may have gone by without it: offline, or behind on
@@ -378,12 +391,30 @@ impl OpenChannel {
     /// Shows the channel's newest messages again in place of a window, as
     /// they were kept. A window on its way is dropped.
     pub fn present(&mut self) {
-        if let Some(latest) = self.latest.take() {
+        let window = std::mem::take(&mut self.shown);
+        if let Some(latest) = self.rejoin(window) {
             self.shown = latest;
             self.replaced();
         } else if self.focusing {
             self.replaced();
         }
+    }
+
+    /// Takes the newest messages kept behind `window`: a window cut from
+    /// them goes back in front of them, the newest a closed channel keeps
+    /// of both. Without a window, `window` is what shows, and stays.
+    fn rejoin(&mut self, window: Run) -> Option<Run> {
+        let Some(mut latest) = self.latest.take() else {
+            self.shown = window;
+            return None;
+        };
+        if std::mem::take(&mut self.cut) {
+            latest.complete = window.complete;
+            latest.hidden = window.hidden;
+            latest.messages.extend(window.messages);
+            latest.keep_newest(KEPT_MESSAGES);
+        }
+        Some(latest)
     }
 
     /// What shows is replaced: pages on their way are for what showed before.
@@ -478,6 +509,22 @@ impl OpenChannel {
                 for message in page.messages {
                     self.insert(message);
                 }
+                // Scrolled up past what it keeps, the timeline becomes a
+                // window of its oldest messages, as Discord's client's does
+                // past 120: those after them are kept behind it, following
+                // live events, and show again as it's scrolled down or Jump
+                // to present is clicked, which shows now.
+                if !self.detached()
+                    && let Some(&cut) = self.shown.messages.keys().nth(KEPT_MESSAGES)
+                {
+                    let mut newest = Run {
+                        messages: self.shown.messages.split_off(&cut),
+                        ..Run::default()
+                    };
+                    newest.keep_newest(KEPT_MESSAGES);
+                    self.latest = Some(newest);
+                    self.cut = true;
+                }
                 if self.detached() {
                     while self.shown.messages.len() > KEPT_MESSAGES {
                         self.shown.messages.pop_last();
@@ -499,9 +546,10 @@ impl OpenChannel {
             Load::Around(_) => {
                 self.focusing = false;
                 let shown = std::mem::take(&mut self.shown);
-                if self.latest.is_none() {
-                    self.latest = Some(shown);
-                }
+                self.latest = Some(
+                    self.rejoin(shown)
+                        .unwrap_or_else(|| std::mem::take(&mut self.shown)),
+                );
                 self.shown.started(&Page {
                     messages: vec![],
                     ..page
@@ -538,6 +586,7 @@ impl OpenChannel {
     /// The window reaches the present: the newest messages kept join it,
     /// newer as they are for following live events.
     fn attach(&mut self) {
+        self.cut = false;
         if let Some(latest) = self.latest.take() {
             for (order, message) in latest.messages {
                 self.rendered.remove(&order);
@@ -737,21 +786,25 @@ impl OpenChannel {
         }
         let files = files
             .into_iter()
-            .map(|OutgoingFile { path, spoiler }| {
-                let metadata =
-                    std::fs::metadata(&path).map_err(|_| "Yapfast could not read a file.")?;
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .filter(|_| metadata.is_file())
-                    .ok_or("Choose a file to send.")?;
-                Ok(PendingFile {
-                    path,
-                    name,
-                    size: metadata.len(),
-                    spoiler,
-                })
-            })
+            .map(
+                |OutgoingFile {
+                     path,
+                     name,
+                     spoiler,
+                 }| {
+                    let metadata =
+                        std::fs::metadata(&path).map_err(|_| "Yapfast could not read a file.")?;
+                    if !metadata.is_file() || name.is_empty() {
+                        return Err("Choose a file to send.");
+                    }
+                    Ok(PendingFile {
+                        path,
+                        name,
+                        size: metadata.len(),
+                        spoiler,
+                    })
+                },
+            )
             .collect::<Result<Vec<_>, &'static str>>()?;
         let reply = match reply {
             Some(item) => Some(
@@ -783,6 +836,7 @@ impl OpenChannel {
             options,
             files,
             failed: false,
+            upload_percent: 0,
         });
         self.start_send(discord, done, &nonce);
     }
@@ -807,29 +861,49 @@ impl OpenChannel {
         let files: Vec<_> = pending
             .files
             .iter()
-            .map(|file| (file.path.clone(), file.name.clone(), file.spoiler))
+            .map(|file| {
+                (
+                    upload_name(&file.name, file.spoiler),
+                    file.path.clone(),
+                    file.size,
+                )
+            })
             .collect();
+        let total = files.iter().map(|file| file.2).sum::<u64>();
+        pending.upload_percent = if total == 0 { 100 } else { 0 };
         tokio::spawn(async move {
-            let result = async {
-                let mut read = Vec::with_capacity(files.len());
-                for (path, name, spoiler) in files {
-                    let data = tokio::fs::read(&path)
-                        .await
-                        .map_err(|_| format!("Yapfast could not read {name}."))?;
-                    read.push((upload_name(&name, spoiler), data));
-                }
-                let sending = yapfast_discord::api::Sending {
-                    nonce: &nonce,
-                    reply: reply.as_deref(),
-                    ping_reply: !options.quiet_reply,
-                    silent: options.silent,
-                };
+            let sending = yapfast_discord::api::Sending {
+                nonce: &nonce,
+                reply: reply.as_deref(),
+                ping_reply: !options.quiet_reply,
+                silent: options.silent,
+            };
+            let result = if files.is_empty() {
+                discord.send(&guild, &channel, &body, sending, vec![]).await
+            } else {
+                let progress = Mutex::new((0_u64, 0_u8, Instant::now()));
+                let (updates, upload_room, upload_nonce) =
+                    (done.clone(), room.clone(), nonce.clone());
                 discord
-                    .send(&guild, &channel, &body, sending, read)
+                    .send_files(&guild, &channel, &body, sending, files, move |bytes| {
+                        let (sent, shown, last) = &mut *progress.lock().unwrap();
+                        *sent += bytes;
+                        let percent = (*sent * 100 / total) as u8;
+                        if percent > *shown
+                            && (percent == 100 || last.elapsed() >= Duration::from_millis(100))
+                        {
+                            *shown = percent;
+                            *last = Instant::now();
+                            let _ = updates.send(Done::UploadProgress {
+                                room: upload_room.clone(),
+                                nonce: upload_nonce.clone(),
+                                percent,
+                            });
+                        }
+                    })
                     .await
-                    .map_err(|error| error.to_string())
             }
-            .await;
+            .map_err(|error| error.to_string());
             let _ = done.send(Done::Sent {
                 room,
                 nonce,
@@ -947,6 +1021,27 @@ impl OpenChannel {
                 pinned,
                 result,
             });
+        });
+    }
+
+    /// Suppresses every embed on a message for everyone in the channel.
+    pub fn suppress_embeds(&mut self, discord: &Discord, done: &UnboundedSender<Done>, item: &str) {
+        let Some(id) = sent_id(item).map(str::to_owned) else {
+            return;
+        };
+        let flags = id
+            .parse::<u64>()
+            .ok()
+            .and_then(|order| self.shown.messages.get(&order))
+            .map_or(0, |message| message.flags);
+        let (discord, done) = (discord.clone(), done.clone());
+        let (room, channel) = (self.room.clone(), self.channel.clone());
+        tokio::spawn(async move {
+            let result = discord
+                .suppress_embeds(&channel, &id, flags)
+                .await
+                .map_err(|error| format!("Could not remove the embeds: {error}"));
+            let _ = done.send(Done::EmbedsSuppressed { room, result });
         });
     }
 
@@ -1458,6 +1553,7 @@ impl OpenChannel {
         &mut self,
         discord: &Discord,
         done: &UnboundedSender<Done>,
+        request: u64,
         item: String,
         index: usize,
     ) {
@@ -1467,6 +1563,7 @@ impl OpenChannel {
             .and_then(|attachment| attachment.view_url.clone())
         else {
             let _ = done.send(Done::Image {
+                request,
                 room,
                 item,
                 index,
@@ -1507,6 +1604,7 @@ impl OpenChannel {
                 }
             };
             let _ = done.send(Done::Image {
+                request,
                 room,
                 item,
                 index,
@@ -1553,6 +1651,13 @@ impl OpenChannel {
                     server.deletes(channel, &me, &server.marks.roles)
                 })
         });
+        // In the server, not the channel, as Discord's client asks before it
+        // marks a timed out author (canManageUser).
+        let moderates = server.as_ref().is_some_and(|server| {
+            server.server_permissions(&me, &server.marks.roles)
+                & yapfast_discord::ready::permission::MODERATE_MEMBERS
+                != 0
+        });
         let rendering = Rendering {
             names: discord.names_version(),
             me: me.clone(),
@@ -1562,6 +1667,7 @@ impl OpenChannel {
             may_pin,
             may_forward,
             deletes,
+            moderates,
         };
         if !rendering.alike(&self.rendered_with) {
             self.rendered.clear();
@@ -1612,6 +1718,13 @@ impl OpenChannel {
         let me_name = name(&me, "You");
         let me_avatar = discord.avatar(Some(&self.guild), &me);
         let me_color = server.and_then(|server| discord.color(server, &me));
+        // Dressed as the sent message will be, so nothing pops in on send.
+        let me_decoration = discord.decoration(Some(&self.guild), &me);
+        let me_style = discord
+            .style(Some(&self.guild), &me)
+            .map(|style| Arc::new(style.into()));
+        let me_gradient = server.and_then(|server| discord.gradient(server, &me));
+        let me_tag = discord::server_tag(discord.server_tag(&me));
         for pending in pending {
             let (body, mentions) = rendered(discord, server.map(|server| &**server), &pending.body);
             rows.push(Arc::new(ChatMessage {
@@ -1621,7 +1734,11 @@ impl OpenChannel {
                 sender: discord::sender_id(&me),
                 spoilers: true,
                 avatar: Some(me_avatar.clone()),
+                decoration: me_decoration.clone(),
+                style: me_style.clone(),
                 color: me_color,
+                color_end: me_gradient,
+                tag: me_tag.clone(),
                 // Sent with its mentions in Discord's form, shown with their names.
                 body,
                 mentions,
@@ -1629,8 +1746,10 @@ impl OpenChannel {
                 own: true,
                 delivery: if pending.failed {
                     Delivery::Failed
-                } else {
+                } else if pending.files.is_empty() {
                     Delivery::Sending
+                } else {
+                    Delivery::Uploading(pending.upload_percent)
                 },
                 reply: pending.reply.as_ref().and_then(|id| {
                     let original = self.message(id.parse().unwrap_or_default())?;
@@ -1657,10 +1776,12 @@ impl OpenChannel {
                         preview: None,
                         preview_failed: false,
                         placement: Placement::Message,
+                        from_embed: false,
                         gif: None,
                         url: None,
                         spoiler: file.spoiler,
                         video: false,
+                        audio: false,
                         description: None,
                     })
                     .collect(),
@@ -1695,7 +1816,13 @@ impl OpenChannel {
         let marks = server.map(|server| &*server.marks);
         let server = server.map(|server| &*server.server);
         let (body, mentions) = rendered(discord, server, &message.content);
-        let body = match &message.system {
+        let guild = (self.guild != yapfast_discord::ready::PRIVATE).then_some(self.guild.as_str());
+        let notice = chat_notice(discord, guild, server, message);
+        let body = match notice
+            .as_ref()
+            .map(|notice| notice.text.as_str())
+            .or(message.system.as_deref())
+        {
             Some(system) => system_body(&author, system),
             None => body,
         };
@@ -1742,8 +1869,10 @@ impl OpenChannel {
                         Shown::Sticker => Placement::Sticker,
                         Shown::Component(slot) => Placement::Component(slot),
                     },
+                    from_embed: attachment.from_embed,
                     spoiler: attachment.spoiler,
                     video: attachment.video_url.is_some(),
+                    audio: attachment.audio,
                     gif: super::gifs::favorite_gif(attachment),
                     url: Some(
                         attachment
@@ -1813,6 +1942,25 @@ impl OpenChannel {
         // Discord's client: Discord has no copy to reply to, react to, pin
         // or delete.
         let shared = !message.ephemeral;
+        let has_embeds = !message.embeds.is_empty()
+            || message
+                .attachments
+                .iter()
+                .any(|attachment| attachment.from_embed);
+        // Discord's client offers to remove embeds only from a message that
+        // keeps something else: its text, stickers, components or a poll.
+        let keeps_more = !message.content.is_empty()
+            || !message.components.is_empty()
+            || message.poll.is_some()
+            || message
+                .attachments
+                .iter()
+                .any(|attachment| attachment.shown == Shown::Sticker);
+        let may_suppress = match self.rendered_with.deletes {
+            yapfast_discord::ready::Deletes::Any => true,
+            yapfast_discord::ready::Deletes::Own => own,
+            yapfast_discord::ready::Deletes::None => false,
+        };
         ChatMessage {
             id,
             item: format!("d:{}", message.id),
@@ -1834,6 +1982,7 @@ impl OpenChannel {
             color: server.and_then(|server| discord.color(server, &message.author_id)),
             color_end: server.and_then(|server| discord.gradient(server, &message.author_id)),
             bot: message.bot,
+            webhook: message.webhook_id.is_some(),
             tag: discord::server_tag(discord.server_tag(&message.author_id)),
             // Discord's client marks a person, not a bot, who joined in the
             // last week, unless the server itself is that new.
@@ -1845,7 +1994,21 @@ impl OpenChannel {
                         .joined_at(&self.guild, &message.author_id)
                         .is_some_and(|joined| now.saturating_sub(joined) < NEW_MEMBER_MS)
             },
+            author_timed_out_until: self.moderated_timeout(
+                discord,
+                server.zip(marks),
+                me,
+                &message.author_id,
+            ),
             forwarded: message.forwarded,
+            forward_origin: message.forward_origin.as_ref().map(|origin| {
+                let guild = origin.guild_id.as_deref().unwrap_or(discord::DM_GUILD);
+                crate::chat::ForwardOrigin {
+                    room: discord::room_id(guild, &origin.channel_id),
+                    item: format!("d:{}", origin.message_id),
+                    timestamp: origin.timestamp,
+                }
+            }),
             body,
             formatted: ordinary,
             time: crate::clock::time(timestamp),
@@ -1873,6 +2036,8 @@ impl OpenChannel {
             cards,
             mentions,
             emoji: custom_emoji(message),
+            left_out: message.left_out.clone().unwrap_or_default(),
+            linked: message.linked.clone(),
             can_reply: ordinary && shared,
             can_edit: own && message.editable,
             can_delete: shared && self.rendered_with.deletes.allow(message, me),
@@ -1880,11 +2045,41 @@ impl OpenChannel {
             can_forward: message.forwardable && self.rendered_with.may_forward,
             pinned: message.pinned,
             can_pin: ordinary && shared && self.rendered_with.may_pin,
+            can_suppress_embeds: shared
+                && !message.forwarded
+                && has_embeds
+                && keeps_more
+                && message.flags & yapfast_discord::message::SUPPRESS_EMBEDS == 0
+                && may_suppress,
             thread: self.thread_link(&snapshot.names, server, message),
             poll: message.poll.as_ref().map(|poll| chat_poll(poll, own)),
             voice: chat_voice(message),
-            notice: chat_notice(message),
+            notice,
         }
+    }
+
+    /// When `author`'s timeout ends, for an account that may time them out;
+    /// see [`shown_timeout`]. Their roles are looked up only while they're
+    /// timed out.
+    fn moderated_timeout(
+        &self,
+        discord: &Discord,
+        server: Option<(
+            &yapfast_discord::ready::Server,
+            &yapfast_discord::marked::ServerMarks,
+        )>,
+        me: &str,
+        author: &str,
+    ) -> Option<u64> {
+        let (server, marks) = server.filter(|_| self.rendered_with.moderates)?;
+        let until = discord.timed_out_until(&self.guild, author)?;
+        let roles = discord.roles(&self.guild, author);
+        shown_timeout(
+            server,
+            (me, marks.roles.as_slice()),
+            (author, &roles[..]),
+            until,
+        )
     }
 
     /// Whether the list of accounts whose messages are collapsed changed.
@@ -1955,6 +2150,22 @@ impl OpenChannel {
     }
 }
 
+/// When `author`, holding their roles and timed out `until`, has their
+/// timeout shown to `me`, holding its roles, which has Moderate Members in
+/// the server ([`Rendering::moderates`]): only when it outranks them, as
+/// Discord's client asks (canManageUser), so never on the owner, on itself
+/// or on someone whose highest role is as high.
+pub(super) fn shown_timeout(
+    server: &yapfast_discord::ready::Server,
+    (me, my_roles): (&str, &[String]),
+    (author, roles): (&str, &[String]),
+    until: u64,
+) -> Option<u64> {
+    server
+        .outranks(me, my_roles, author, roles)
+        .then_some(until)
+}
+
 /// What rendering a message depends on besides the message and its
 /// previews: the names known, who this account is and blocks, the server's
 /// roles and channels, which mentions show by name, and this account's roles
@@ -1972,6 +2183,9 @@ pub(super) struct Rendering {
     pub(super) may_forward: bool,
     /// Whose messages this account may delete here.
     pub(super) deletes: Deletes,
+    /// This account has Moderate Members in the server, so its messages
+    /// show whom it outranks timed out.
+    pub(super) moderates: bool,
 }
 
 impl Rendering {
@@ -1994,6 +2208,10 @@ impl Rendering {
                     || (one.role_names == other.role_names
                         && one.role_colors == other.role_colors
                         && channels(one).eq(channels(other))))
+                    // Whom this account outranks, for the timeout clock.
+                    && (Arc::ptr_eq(&one.server, &other.server)
+                        || (one.role_positions == other.role_positions
+                            && one.owner_id == other.owner_id))
                     && (Arc::ptr_eq(marks, others)
                         || (marks.roles == others.roles
                             && marks.suppress_everyone == others.suppress_everyone
@@ -2008,6 +2226,7 @@ impl Rendering {
             && self.may_pin == other.may_pin
             && self.may_forward == other.may_forward
             && self.deletes == other.deletes
+            && self.moderates == other.moderates
             && server
     }
 }
@@ -2073,11 +2292,15 @@ fn change(messages: &mut BTreeMap<u64, Message>, channel: &str, event: &Live) ->
             message,
             key,
             emoji,
+            animated,
             me,
             added,
+            ..
         } if id == channel => {
             let order = message.parse().unwrap_or_default();
-            messages.get_mut(&order)?.react(key, emoji, *me, *added);
+            messages
+                .get_mut(&order)?
+                .react(key, emoji, *animated, *me, *added);
             Some(order)
         }
         Live::ReactionsCleared {

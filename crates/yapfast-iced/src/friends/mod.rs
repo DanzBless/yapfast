@@ -12,7 +12,7 @@ use iced::{
 };
 use yapfast_core::{
     application::{Action, AddFriend, DmScreen, Navigation},
-    chat::{Friend, Presence},
+    chat::{Blocked, Friend, Presence, RelationshipChange},
 };
 
 use crate::{
@@ -45,11 +45,20 @@ const ADD_WIDTH: f32 = 460.0;
 /// The friends list's id, which a switch of tab scrolls back to its top.
 const LIST: &str = "friends";
 
+/// Which tab of the friends screen is showing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Online,
+    All,
+    Blocked,
+}
+
 /// What the friends and requests screens keep.
 #[derive(Default)]
 pub struct Friends {
-    /// All friends, rather than those around.
-    pub all: bool,
+    /// Which tab of the friends screen is selected.
+    pub tab: Tab,
     pub filter: String,
     pub scroll: Option<Scroll>,
     pub spam_open: bool,
@@ -62,13 +71,15 @@ pub struct Friends {
 
 #[derive(Clone, Debug)]
 pub enum Event {
-    All(bool),
+    Tab(Tab),
     Filter(String),
     Scrolled(Scroll),
     /// Their DM, from the row or its button.
     Message(String),
     /// Their menu, by a right click on their row.
     Menu(String),
+    /// Unblock someone from the Blocked tab.
+    Unblock(String),
     Accept(String),
     Remove(String),
     /// A message request's conversation.
@@ -94,12 +105,12 @@ pub fn dm_screen(app: &App) -> Option<DmScreen> {
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
     match event {
-        Event::All(all) => {
+        Event::Tab(tab) => {
             // A tab shows its list in place of the Add Friend page.
             if app.client.state().add_friend.is_some() {
                 app.client.dispatch(Action::CloseAddFriend);
             }
-            app.friends.all = all;
+            app.friends.tab = tab;
             app.friends.scroll = None;
             return Task::batch([
                 operation::scroll_to(
@@ -130,6 +141,11 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
                 crate::person_menu::CONTEXT_MENU,
             );
         }
+        Event::Unblock(user) => app.client.dispatch(Action::ChangeRelationship {
+            user,
+            change: RelationshipChange::Unblock,
+            location: "Friends",
+        }),
         Event::Accept(user) => app.client.dispatch(Action::Befriend(user)),
         Event::Remove(user) => app.client.dispatch(Action::RemoveFriendRequest(user)),
         Event::Open(room) => {
@@ -147,7 +163,9 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
         }
         Event::DismissNote => app.friends.note_closed = true,
         Event::Settings => {
-            return app.update(crate::app::settings(crate::settings::Event::Reopen));
+            return app.update(crate::app::settings(crate::settings::Event::Open(
+                crate::settings::Section::Discord,
+            )));
         }
         Event::AddName(name) => {
             app.friends.add_name = name;
@@ -187,17 +205,25 @@ pub fn friends_pictures(app: &App) -> Vec<String> {
     let mut urls = Vec::new();
     match dm_screen(app) {
         Some(DmScreen::Friends) => {
-            let shown = friends_shown(app.ctx());
             let scroll = app.friends.scroll.unwrap_or(Scroll::new(app.window.height));
-            let (first, last) = scroll.range(shown.len(), ROW, 0.0);
-            let cosmetics = app.client.state().cosmetics;
-            for friend in &shown[first..last] {
-                urls.extend(friend.avatar.clone());
-                // The decoration's still, and the animated one it plays
-                // while the friend is pointed at.
-                if let Some(still) = cosmetics.decoration(friend.decoration.as_deref()) {
-                    urls.push(crate::looks::animated_url(still));
-                    urls.push(still.to_owned());
+            if app.friends.tab == Tab::Blocked {
+                let shown = blocked_shown(app.ctx());
+                let (first, last) = scroll.range(shown.len(), ROW, 0.0);
+                for person in &shown[first..last] {
+                    urls.extend(person.avatar.clone());
+                }
+            } else {
+                let shown = friends_shown(app.ctx());
+                let (first, last) = scroll.range(shown.len(), ROW, 0.0);
+                let cosmetics = app.client.state().cosmetics;
+                for friend in &shown[first..last] {
+                    urls.extend(friend.avatar.clone());
+                    // The decoration's still, and the animated one it plays
+                    // while the friend is pointed at.
+                    if let Some(still) = cosmetics.decoration(friend.decoration.as_deref()) {
+                        urls.push(crate::looks::animated_url(still));
+                        urls.push(still.to_owned());
+                    }
                 }
             }
             urls.extend(crate::active_now::active_now_pictures(app));
@@ -206,6 +232,14 @@ pub fn friends_pictures(app: &App) -> Vec<String> {
             let rows = request_rows(app.client.state(), false);
             for request in rows.incoming.iter().chain(&rows.sent).chain(&rows.spam) {
                 urls.extend(request.avatar.map(str::to_owned));
+            }
+        }
+        Some(DmScreen::Discover) => {
+            if let Some(discover) = &app.client.state().discover {
+                for guild in &discover.guilds {
+                    urls.extend(guild.icon.clone());
+                    urls.extend(guild.splash.clone());
+                }
             }
         }
         None => {}
@@ -247,6 +281,7 @@ pub fn friends_header<'a>(ctx: crate::ctx::Ctx<'a>, screen: DmScreen) -> Element
     let (icon, name) = match screen {
         DmScreen::Friends => (Icon::Users, "Friends"),
         DmScreen::Requests => (Icon::Inbox, "Requests"),
+        DmScreen::Discover => (Icon::Community, "Discover"),
     };
     let mut head = row![
         ctx.look.glyph(icon, 22, theme.channel_read),
@@ -258,7 +293,7 @@ pub fn friends_header<'a>(ctx: crate::ctx::Ctx<'a>, screen: DmScreen) -> Element
     .spacing(10)
     .align_y(Alignment::Center);
     if screen == DmScreen::Friends {
-        let all = ctx.friends.all;
+        let tab = ctx.friends.tab;
         let page = add_page(ctx);
         // The tabs sit 16 px apart, 6 px more than the header's spacing.
         let apart = |tab| container(tab).padding(Padding::ZERO.right(6));
@@ -267,16 +302,16 @@ pub fn friends_header<'a>(ctx: crate::ctx::Ctx<'a>, screen: DmScreen) -> Element
             .push(apart(header_tab(
                 ctx,
                 "Online",
-                !all && !page,
+                tab == Tab::Online && !page,
                 false,
-                Some(Message::Friends(Event::All(false))),
+                Some(Message::Friends(Event::Tab(Tab::Online))),
             )))
             .push(apart(header_tab(
                 ctx,
                 "All",
-                all && !page,
+                tab == Tab::All && !page,
                 false,
-                Some(Message::Friends(Event::All(true))),
+                Some(Message::Friends(Event::Tab(Tab::All))),
             )))
             .push(apart(header_tab(
                 ctx,
@@ -284,6 +319,13 @@ pub fn friends_header<'a>(ctx: crate::ctx::Ctx<'a>, screen: DmScreen) -> Element
                 false,
                 false,
                 Some(Message::Side(crate::sidebar::Event::Requests)),
+            )))
+            .push(apart(header_tab(
+                ctx,
+                "Blocked",
+                tab == Tab::Blocked && !page,
+                false,
+                Some(Message::Friends(Event::Tab(Tab::Blocked))),
             )));
         head = if page {
             head.push(header_tab(ctx, "Add Friend", true, true, None))
@@ -321,6 +363,8 @@ pub fn friends_header<'a>(ctx: crate::ctx::Ctx<'a>, screen: DmScreen) -> Element
     } else {
         head = head.push(Space::new().width(Length::Fill));
     }
+    // With Discord's bar off, its Inbox and Help, as every header ends.
+    head = head.extend(crate::header::bar_tools(ctx));
     container(head)
         .padding([0, 16])
         .width(Length::Fill)
@@ -400,6 +444,9 @@ pub fn friends_screen<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
 }
 
 fn friends_list<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
+    if ctx.friends.tab == Tab::Blocked {
+        return blocked_list(ctx);
+    }
     let theme = ctx.look.theme;
     let state = ctx.state;
     if state.friends.is_empty() {
@@ -411,41 +458,12 @@ fn friends_list<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         );
     }
     let shown = friends_shown(ctx);
-    // Discord's field: a 1 px border, a magnifier, 40 px in all.
-    let (ink, hint, selection) = (theme.text, theme.muted, theme.selection);
-    let input = iced::widget::text_input("Search", &ctx.friends.filter)
-        .id(iced::widget::Id::new(SEARCH))
-        .size(15)
-        .padding(0)
-        .on_input(|text| Message::Friends(Event::Filter(text)))
-        .style(move |_, _| iced::widget::text_input::Style {
-            background: iced::Color::TRANSPARENT.into(),
-            border: iced::Border::default(),
-            icon: ink,
-            placeholder: hint,
-            value: ink,
-            selection,
-        });
-    let (ground, line) = if theme.bonfire {
-        (crate::style::hex(0x16161a), crate::style::hex(0x303035))
-    } else {
-        (theme.sunken, iced::Color::TRANSPARENT)
-    };
-    let search = container(
-        row![ctx.look.glyph(Icon::Search, 16, theme.secondary), input]
-            .spacing(8)
-            .align_y(Alignment::Center),
-    )
-    .padding([0, 14])
-    .height(40)
-    .width(Length::Fill)
-    .align_y(Alignment::Center)
-    .style(move |_| crate::style::outlined(ground, line, 8.0));
+    let search = friends_search_box(ctx);
     // Discord's heading is white, mixed case, set lower, with an en dash.
     let heading = container(
         text(format!(
             "{} \u{2014} {}",
-            if ctx.friends.all {
+            if ctx.friends.tab == Tab::All {
                 "All Friends"
             } else {
                 "Online"
@@ -644,6 +662,27 @@ fn add_friend_page<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     if !note.is_empty() {
         page = page.push(text(note).size(13).color(ink));
     }
+    // What plugins add under the box (`friends.add`), as Discord's own
+    // sections there; the page scrolls once they outgrow it.
+    #[cfg(feature = "plugins")]
+    {
+        let sections = crate::plugin_slots::friends_add_sections(ctx);
+        if !sections.is_empty() {
+            page = page.push(Space::new().height(13));
+            for section in sections {
+                page = page.push(section);
+            }
+            return scroll_view(page.padding(Padding {
+                top: 20.0,
+                left: 30.0,
+                right: 30.0,
+                bottom: 20.0,
+            }))
+            .height(Length::Fill)
+            .style(scrollbar(theme))
+            .into();
+        }
+    }
     page.height(Length::Fill).into()
 }
 
@@ -672,12 +711,29 @@ fn friend_row<'a>(
         false,
         theme.dark,
     );
+    #[cfg(feature = "plugins")]
+    let marked = crate::plugin_slots::friend_mark(ctx, &friend.id);
+    #[cfg(feature = "plugins")]
+    let shown_name = marked.name.unwrap_or(friend.name.as_str());
+    #[cfg(not(feature = "plugins"))]
+    let shown_name = friend.name.as_str();
     let name = ctx.person_name(
-        &friend.name,
+        shown_name,
         crate::people::NameInk::new(16.0, 700, theme.text)
             .style(style.as_ref())
             .plain(!pointed),
     );
+    // A plugin's badges after the name.
+    #[cfg(feature = "plugins")]
+    let name: Element<'a, Message> = if marked.badges.is_empty() {
+        name
+    } else {
+        let mut line = row![name].spacing(4).align_y(Alignment::Center);
+        for badge in marked.badges {
+            line = line.push(badge);
+        }
+        line.into()
+    };
     let status = Status::of(friend.activity.as_deref());
     let sub: Element<'a, Message> = match (spot, status.is_empty()) {
         (Some(spot), true) => ctx.voice_spot(spot, 13.0, false),
@@ -761,7 +817,19 @@ fn friend_row<'a>(
             friend.id.clone(),
             false,
         )));
-    RightPress::new(area, move |_| Message::Friends(Event::Menu(id.clone()))).into()
+    let row: Element<'a, Message> =
+        RightPress::new(area, move |_| Message::Friends(Event::Menu(id.clone()))).into();
+    // A plugin's lines on hover.
+    #[cfg(feature = "plugins")]
+    if !marked.tip.is_empty() {
+        return iced::widget::tooltip(
+            row,
+            controls::tip(theme, marked.tip),
+            iced::widget::tooltip::Position::Bottom,
+        )
+        .into();
+    }
+    row
 }
 
 /// The dialog that adds a Discord friend by username.
@@ -835,10 +903,190 @@ pub fn add_friend_view<'a>(ctx: crate::ctx::Ctx<'a>) -> Option<Element<'a, Messa
 /// search's text.
 fn friends_shown<'a>(ctx: crate::ctx::Ctx<'a>) -> Vec<&'a Friend> {
     let query = ctx.friends.filter.trim().to_lowercase();
-    ctx.state
+    let all = ctx.friends.tab == Tab::All;
+    #[cfg_attr(
+        not(feature = "plugins"),
+        allow(unused_mut, reason = "only a plugin orders or hides friends")
+    )]
+    let mut shown: Vec<&'a Friend> = ctx
+        .state
         .friends
         .iter()
-        .filter(|friend| ctx.friends.all || around(friend))
+        .filter(|friend| all || around(friend))
         .filter(|friend| query.is_empty() || friend.name.to_lowercase().contains(&query))
+        .collect();
+    // What plugins mark friends with (`ui.mark_place` `friend`): hidden ones
+    // leave the list, and an order sorts the rest, Yapfast's after them.
+    #[cfg(feature = "plugins")]
+    crate::plugin_slots::order_friends(ctx.state, &mut shown);
+    shown
+}
+
+/// The blocked accounts whose display name or username holds the search's text.
+fn blocked_shown<'a>(ctx: crate::ctx::Ctx<'a>) -> Vec<&'a Blocked> {
+    let query = ctx.friends.filter.trim().to_lowercase();
+    ctx.state
+        .discord_blocked
+        .iter()
+        .filter(|person| {
+            query.is_empty()
+                || person.name.to_lowercase().contains(&query)
+                || person
+                    .username
+                    .as_deref()
+                    .is_some_and(|username| username.to_lowercase().contains(&query))
+        })
         .collect()
+}
+
+/// The search field shared by the friends and blocked tabs.
+fn friends_search_box<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
+    let theme = ctx.look.theme;
+    // Discord's field: a 1 px border, a magnifier, 40 px in all.
+    let (ink, hint, selection) = (theme.text, theme.muted, theme.selection);
+    let input = iced::widget::text_input("Search", &ctx.friends.filter)
+        .id(iced::widget::Id::new(SEARCH))
+        .size(15)
+        .padding(0)
+        .on_input(|text| Message::Friends(Event::Filter(text)))
+        .style(move |_, _| iced::widget::text_input::Style {
+            background: iced::Color::TRANSPARENT.into(),
+            border: iced::Border::default(),
+            icon: ink,
+            placeholder: hint,
+            value: ink,
+            selection,
+        });
+    let (ground, line) = if theme.bonfire {
+        (crate::style::hex(0x16161a), crate::style::hex(0x303035))
+    } else {
+        (theme.sunken, iced::Color::TRANSPARENT)
+    };
+    container(
+        row![ctx.look.glyph(Icon::Search, 16, theme.secondary), input]
+            .spacing(8)
+            .align_y(Alignment::Center),
+    )
+    .padding([0, 14])
+    .height(40)
+    .width(Length::Fill)
+    .align_y(Alignment::Center)
+    .style(move |_| crate::style::outlined(ground, line, 8.0))
+    .into()
+}
+
+/// The Blocked tab on the friends screen.
+fn blocked_list<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
+    let theme = ctx.look.theme;
+    let shown = blocked_shown(ctx);
+    let heading = container(
+        text(format!("Blocked \u{2014} {}", shown.len()))
+            .size(14)
+            .font(SEMIBOLD)
+            .color(theme.text),
+    )
+    .height(42)
+    .padding(Padding::ZERO.top(7))
+    .align_y(Alignment::Center);
+    let mut page = column![
+        container(friends_search_box(ctx)).padding(Padding::ZERO.right(16)),
+        heading,
+    ]
+    .spacing(8)
+    .padding(Padding {
+        top: 16.0,
+        left: 24.0,
+        right: 0.0,
+        bottom: 0.0,
+    })
+    .height(Length::Fill);
+    if shown.is_empty() {
+        let words = if ctx.friends.filter.is_empty() {
+            "You haven't blocked anyone."
+        } else {
+            "No blocked account matches that."
+        };
+        page = page.push(container(text(words).size(14).color(theme.secondary)).padding([0, 8]));
+    }
+    let scroll = ctx
+        .friends
+        .scroll
+        .unwrap_or(Scroll::new(ctx.look.window.height));
+    let (first, last) = scroll.range(shown.len(), ROW, 0.0);
+    let total = shown.len() as f32 * ROW + 16.0;
+    let mut rows = Rows::new(total);
+    for (index, person) in shown.iter().enumerate().take(last).skip(first) {
+        rows.push(
+            crate::app::key(&person.id),
+            index as f32 * ROW,
+            ROW,
+            container(blocked_row(ctx, person)).padding(Padding::ZERO.right(16)),
+        );
+    }
+    let list = scroll_view(rows)
+        .id(iced::widget::Id::new(LIST))
+        .on_scroll(|viewport| Message::Friends(Event::Scrolled(Scroll::of(viewport))))
+        .height(Length::Fill)
+        .style(scrollbar(theme));
+    page.push(list).into()
+}
+
+/// A blocked account's row on the Friends screen's Blocked tab.
+fn blocked_row<'a>(ctx: crate::ctx::Ctx<'a>, person: &'a Blocked) -> Element<'a, Message> {
+    let theme = ctx.look.theme;
+    let pointed = ctx.pointed.member.as_deref() == Some(person.id.as_str());
+    let face = Face::new(person.avatar.as_deref(), &person.name, 32.0);
+    let name = ctx.person_name(
+        &person.name,
+        crate::people::NameInk::new(16.0, 700, theme.text),
+    );
+    let sub_text = person.username.as_deref().unwrap_or("Blocked");
+    let sub: Element<'a, Message> = text(sub_text)
+        .size(theme.type_size("small", 13.0))
+        .font(theme.font("small", crate::fonts::REGULAR))
+        .color(theme.muted)
+        .into();
+    let unblock = action(
+        theme,
+        "Unblock",
+        Kind::Plain,
+        Some(Message::Friends(Event::Unblock(person.id.clone()))),
+    )
+    .small();
+    let content = row![ctx.person(Person::new(face, name).sub(sub)), unblock,]
+        .spacing(12)
+        .padding(Padding::ZERO.right(20))
+        .height(ROW)
+        .align_y(Alignment::Center);
+    let ground = if pointed {
+        theme.hover
+    } else {
+        iced::Color::TRANSPARENT
+    };
+    let row_face = container(content)
+        .width(Length::Fill)
+        .style(move |_| rounded(ground, 8.0));
+    let line = if theme.bonfire {
+        crate::style::hex(0x28282d)
+    } else {
+        theme.line
+    };
+    let mut layers = stack![row_face];
+    if !pointed {
+        layers = layers.push(
+            container(controls::bar(line, Length::Fill, 1))
+                .padding(Padding::ZERO.left(6).right(20)),
+        );
+    }
+    let id = person.id.clone();
+    let area = mouse_area(layers)
+        .on_enter(Message::Members(crate::members::Event::Point(
+            person.id.clone(),
+            true,
+        )))
+        .on_exit(Message::Members(crate::members::Event::Point(
+            person.id.clone(),
+            false,
+        )));
+    RightPress::new(area, move |_| Message::Friends(Event::Menu(id.clone()))).into()
 }

@@ -16,6 +16,10 @@ use yapfast_core::chat::Presence;
 pub use crate::canvas::{Canvas, Ink, finish, to_native};
 use crate::{fonts::TWEMOJI, looks::NameLook};
 
+/// Discord's idle yellow and do-not-disturb red, as the status dot has them.
+pub const IDLE: u32 = 0xf0b232;
+pub const DND: u32 = 0xf23f43;
+
 /// Discord's presence dot at 16 px, on a ring of `ring`: online, idle's
 /// moon, do not disturb's bar, and the phone of someone online on mobile,
 /// which stands 5 px taller (its picture is 16 by 21, drawn 5 px higher),
@@ -55,11 +59,11 @@ pub fn status_dot(
     match presence {
         Presence::Online => canvas.circle(sx(3.0), sx(3.0), sx(10.0), Ink(live, 1.0)),
         Presence::Idle => {
-            canvas.circle(sx(2.0), sx(2.0), sx(12.0), Ink(0xf0b232, 1.0));
+            canvas.circle(sx(2.0), sx(2.0), sx(12.0), Ink(IDLE, 1.0));
             canvas.circle(sx(1.0), sx(1.0), sx(7.0), ring);
         }
         Presence::DoNotDisturb => {
-            canvas.circle(sx(3.0), sx(3.0), sx(10.0), Ink(0xf23f43, 1.0));
+            canvas.circle(sx(3.0), sx(3.0), sx(10.0), Ink(DND, 1.0));
             canvas.rounded(sx(5.0), sx(7.0), sx(6.0), sx(2.0), sx(1.0), ring);
         }
         Presence::Offline => {
@@ -549,6 +553,77 @@ impl NamePicture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each glyph that draws something of `text` set in DM Sans, but
+    /// spaces, with the family of the font it's from.
+    fn drawn_by(text: &str) -> Vec<(String, String)> {
+        crate::tests::install_fonts();
+        let mut system = iced::advanced::graphics::text::font_system()
+            .write()
+            .expect("font system");
+        let system = system.raw();
+        let mut buffer = cosmic_text::Buffer::new(system, cosmic_text::Metrics::new(16.0, 20.0));
+        let attrs =
+            cosmic_text::Attrs::new().family(cosmic_text::Family::Name(crate::fonts::FAMILY));
+        buffer.set_text(system, text, &attrs, cosmic_text::Shaping::Advanced, None);
+        buffer.shape_until_scroll(system, false);
+        let run = buffer.layout_runs().next().expect("a line");
+        run.glyphs
+            .iter()
+            .filter(|glyph| glyph.w > 0.0 && !text[glyph.start..glyph.end].trim().is_empty())
+            .map(|glyph| {
+                let face = system.db().face(glyph.font_id).expect("a face");
+                (
+                    text[glyph.start..glyph.end].to_owned(),
+                    face.families[0].0.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// An emoji draws Twemoji's picture even where DM Sans has the
+    /// character as text (©, ↔, a keycap's digit): it asks to be an emoji
+    /// with its selector, or is one by default. Without one it stays text.
+    #[test]
+    fn an_emoji_is_twemojis_even_where_the_text_font_has_its_character() {
+        for emoji in ["©️", "®️", "™️", "↔️", "1️⃣", "#️⃣", "*️⃣", "⚽", "☀️", "❤"]
+        {
+            assert_eq!(
+                drawn_by(emoji),
+                [(emoji.to_owned(), TWEMOJI.to_owned())],
+                "{emoji}"
+            );
+        }
+        for text in ["©", "™", "↔", "1", "#"] {
+            assert_eq!(
+                drawn_by(text),
+                [(text.to_owned(), crate::fonts::FAMILY.to_owned())],
+                "{text}"
+            );
+        }
+        // In a line, only the emoji's cluster changes font.
+        let line = drawn_by("a1 1️⃣ ©©️");
+        let families: Vec<_> = line
+            .iter()
+            .map(|(text, family)| (text.as_str(), family == TWEMOJI))
+            .collect();
+        assert_eq!(
+            families,
+            [
+                ("a", false),
+                ("1", false),
+                ("1️⃣", true),
+                ("©", false),
+                ("©️", true)
+            ]
+        );
+        // So the picker has the keycaps, as Discord's does.
+        let mut system = iced::advanced::graphics::text::font_system()
+            .write()
+            .expect("font system");
+        assert!(has_emoji(system.raw(), "1️⃣"));
+        assert!(!has_emoji(system.raw(), "1"));
+    }
 
     #[test]
     fn a_picture_cut_to_cover_keeps_its_middle() {

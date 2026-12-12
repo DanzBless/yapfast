@@ -5,7 +5,9 @@ This is iced_tiny_skia 0.14.1 from crates.io under its original MIT licence
 file). The iced client (`crates/yapfast-iced`, docs/iced-client.md) draws
 with it on the CPU; the root `Cargo.toml` patches it in through
 `[patch.crates-io]`, and `crates/yapfast-iced` pins iced to 0.14.0 so the
-two stay matched.
+two stay matched. The CPU renderer uses tiny-skia 0.12 and resvg 0.49,
+the same versions as Yapfast's SVG rendering.
+It shares kurbo 0.13 with the SVG parser.
 
 Stock, it copies and converts every picture on screen, draws pictures,
 glyphs and most quads through tiny-skia's f32 pipeline and a window-sized
@@ -303,6 +305,27 @@ change spans several places):
     as wide as their text, and its cards) went through tiny-skia's
     pipeline and the clip mask: a scrolled frame cost 9 ms, now 1.3 ms.
     On whole pixels every pixel is as before. Tests in `blit.rs`.
+
+44. `engine.rs` `draw_quad`: when deciding if a path can skip the clip
+    mask, check the clip rounded to the same pixel edges as the mask and
+    damage clear. At fractional scale a call's speaking ring could paint
+    pixels outside those edges and leave a thin line when removed.
+    Test in `lib.rs`.
+
+45. `lib.rs` `redraw_whole`, `window/compositor.rs` `present`: the app
+    can ask for the next few frames to be drawn and presented whole, with
+    no past frame to diff against. The status popover asks for three as
+    it opens, closes, or lists or folds its statuses: on Windows it once
+    left part of its expanded list drawn over the account panel, a region
+    no later damage covered. The cause in the damage diff wasn't found;
+    this is a workaround. The count is the process's, so frames of more
+    than one window share it.
+
+46. `layer.rs` and `engine.rs`: paragraphs use the same padded layout
+    rectangle for clipping and damage, intersected with the widget's clip.
+    Colour bitmap glyphs can extend past their advances and line boxes.
+    The layer retains the padded rectangle so it can clear those pixels
+    when the paragraph moves or is removed.
 
 Unmarked lines are iced's. Updating iced means taking the new
 iced_tiny_skia and carrying each marked change over.

@@ -219,7 +219,7 @@ pub const RATE: u32 = 48_000;
 
 /// A sample a stream carries: 16-bit integers or 32-bit floats, in the
 /// machine's own byte order.
-pub trait Sample: Copy + Default + Send + 'static {
+pub trait Sample: bytemuck::Pod + Default + Send {
     #[doc(hidden)]
     const FLOAT: bool;
 }
@@ -261,13 +261,11 @@ impl Format {
 
 /// Samples as the bytes they're made of.
 fn bytes<S: Sample>(samples: &[S]) -> &[u8] {
-    // SAFETY: i16 and f32 have no padding and any alignment suits u8.
-    unsafe { std::slice::from_raw_parts(samples.as_ptr().cast(), size_of_val(samples)) }
+    bytemuck::cast_slice(samples)
 }
 
 fn bytes_mut<S: Sample>(samples: &mut [S]) -> &mut [u8] {
-    // SAFETY: as above, and every bit pattern is a valid i16 or f32.
-    unsafe { std::slice::from_raw_parts_mut(samples.as_mut_ptr().cast(), size_of_val(samples)) }
+    bytemuck::cast_slice_mut(samples)
 }
 
 /// Speakers Yapfast plays to, until dropped.
@@ -422,7 +420,8 @@ impl<S: Sample> Input<S> {
 /// What [`others`] hears from the other applications playing.
 #[cfg(feature = "discord")]
 pub enum Heard<'a> {
-    /// An application started playing, from this process when the system says.
+    /// An application started playing, and the process playing it when the
+    /// system says which.
     Started {
         source: u32,
         process: Option<u32>,
@@ -438,9 +437,11 @@ pub enum Heard<'a> {
 }
 
 /// Hears what every other application plays, at [`RATE`] in stereo, on a
-/// thread of its own until `stop`. Yapfast's own processes are left out. On
-/// Linux each application comes on its own, and those whose name or program
-/// `skip` picks are left out too; Windows mixes them all into one.
+/// thread of its own until `stop`. Yapfast's own processes are left out, and
+/// nothing else is: on Linux each application comes on its own, and those
+/// whose name or program `skip` picks are left out too, so another Discord
+/// client's call is; Windows mixes them all into one stream and can leave out
+/// only Yapfast's processes, so its call is shared.
 /// Returns once it hears, or with why it can't.
 #[cfg(feature = "discord")]
 pub fn others(

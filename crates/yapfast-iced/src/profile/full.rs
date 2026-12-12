@@ -3,12 +3,14 @@
 //! while it's empty and rows the shape of what's coming while Discord
 //! hasn't said.
 
+use std::collections::HashSet;
+
 use crate::widgets::scroll_view;
 use iced::{
-    Alignment, Color, Element, Length, Padding,
-    widget::{Column, Space, button, column, container, mouse_area, row, stack, text},
+    Alignment, Color, Element, Length, Padding, Size,
+    widget::{Column, Space, button, column, container, mouse_area, row, stack, text, tooltip},
 };
-use yapfast_core::chat::{Presence, Wishlist};
+use yapfast_core::chat::{Presence, ProfileGame, ProfileWidget, Wishlist};
 
 use super::{
     Event, Mode, Shown,
@@ -51,9 +53,13 @@ fn list_row<'a>(
     let height = if detail.is_some() { 46.0 } else { 40.0 };
     mouse_area(
         button(
-            row![face, words.width(Length::Fill)]
-                .spacing(12)
-                .align_y(Alignment::Center),
+            container(
+                row![face, words.width(Length::Fill)]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+            )
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
         )
         .padding([0, 8])
         .height(height)
@@ -74,18 +80,11 @@ pub(super) fn full_view<'a>(
 ) -> Element<'a, Message> {
     let look = &shown.look;
     let inks = crate::profile::inks(ctx, look, Mode::Side);
-    let side_width = (width * 0.4 - 8.0).max(340.0);
+    let inset = (width * 0.035).min(32.0);
+    let gap = (width * 0.025).min(24.0);
+    let side_width = ((width - 2.0 * inset - gap) * 0.47).max(1.0);
     let card = yapfast_core::themes::package::art::ArtSurface::Card;
-    let side_body: Element<'a, Message> = scroll_view(crate::profile::body::profile_body(
-        ctx,
-        shown,
-        Mode::Side,
-        side_width,
-        true,
-    ))
-    .height(Length::Fill)
-    .style(scrollbar(ctx.look.theme))
-    .into();
+    let side_body = crate::profile::body::profile_body(ctx, shown, Mode::Side, side_width, true);
     // As Slint's: the spread's left column is the profile card, large, and
     // a theme's card art (Zine's paper, Bubblegum's holo) lies on it at its
     // own size, under its words, not on the whole spread.
@@ -102,13 +101,7 @@ pub(super) fn full_view<'a>(
         .width(side_width)
         .height(Length::Fill)
         .clip(true)
-        .style(super::frame_style(
-            inks,
-            ctx.look.theme,
-            ctx.look.theme.edge,
-            12.0,
-            true,
-        ));
+        .style(super::preview_style(inks, ctx.look.theme));
     let side = mouse_area(crate::profile::cosmetic::dressed(
         ctx,
         shown,
@@ -123,7 +116,7 @@ pub(super) fn full_view<'a>(
     // The spread's own tape holds it down; the card inside it takes none
     // (it floated as a stray stub over the spread's top).
     let tab = crate::profile::profile_tab(ctx, look);
-    let mut tabs = row![].spacing(20).height(40);
+    let mut tabs = row![].spacing(16);
     for entry in &look.tabs {
         let label = match entry {
             Tab::Board => "Board",
@@ -139,8 +132,9 @@ pub(super) fn full_view<'a>(
                 ink: inks.ink,
                 rest: inks.ink3,
                 bar: inks.ink,
-                height: 38.0,
-                rest_font: MEDIUM,
+                height: 32.0,
+                rest_font: SEMIBOLD,
+                reduced_motion: ctx.layout.reduced_motion(),
             },
             Message::Profile(Event::Tab(*entry)),
         );
@@ -151,15 +145,7 @@ pub(super) fn full_view<'a>(
         .width(32)
         .height(32)
         .on_press(Message::Profile(Event::Close))
-        .style(lit_style(None, inks.hover, 16.0));
-    let head = row![
-        tabs,
-        Space::new().width(Length::Fill),
-        container(close).padding(Padding {
-            top: 4.0,
-            ..Padding::ZERO
-        })
-    ];
+        .style(lit_style(Some(inks.tile), inks.hover, 8.0));
     let rule_ink = if inks.themed {
         faded(inks.ink, 0.12)
     } else {
@@ -170,13 +156,12 @@ pub(super) fn full_view<'a>(
         .height(1)
         .style(move |_| rounded(rule_ink, 0));
     let page = tab_page(ctx, shown, tab, &inks);
-    let right = column![head, rule, page]
+    let right = column![tabs.wrap().vertical_spacing(2), rule, page]
         .spacing(12)
         .padding(Padding {
-            top: 4.0,
-            left: 12.0,
-            right: 12.0,
-            bottom: 0.0,
+            top: 8.0,
+            bottom: 8.0,
+            ..Padding::ZERO
         })
         .width(Length::Fill)
         .height(Length::Fill);
@@ -184,7 +169,15 @@ pub(super) fn full_view<'a>(
     // The spread is a dialog, as Slint's `ProfileModal`: a theme's dialog
     // art on its ground, under its words, and any tape on its top edge.
     let dialog = yapfast_core::themes::package::art::ArtSurface::Dialog;
-    let body: Element<'a, Message> = row![side, right].spacing(8).padding(8).into();
+    let body: Element<'a, Message> = row![side, right]
+        .spacing(gap)
+        .padding(Padding {
+            top: 46.0,
+            left: inset,
+            right: inset,
+            bottom: 16.0,
+        })
+        .into();
     let body = match (!inks.themed)
         .then(|| crate::theme_art::art_under(ctx, dialog))
         .flatten()
@@ -194,11 +187,25 @@ pub(super) fn full_view<'a>(
             .into(),
         None => body,
     };
-    let framed: Element<'a, Message> = container(body)
+    let dialog_inks = Inks::new(ctx.look.theme, None, inks.ground);
+    let framed = container(body)
         .width(width)
         .height(height)
-        .style(super::frame_style(inks, ctx.look.theme, edge, 8.0, true))
-        .into();
+        .style(super::frame_style(
+            dialog_inks,
+            ctx.look.theme,
+            edge,
+            16.0,
+            true,
+        ));
+    let framed: Element<'a, Message> = stack![
+        framed,
+        container(close)
+            .width(width)
+            .align_x(Alignment::End)
+            .padding(8),
+    ]
+    .into();
     match (!inks.themed)
         .then(|| crate::theme_art::art_pins(ctx, dialog))
         .flatten()
@@ -221,7 +228,11 @@ pub(super) fn tab_page<'a>(
     let look = &shown.look;
     let profile = look.profile();
     let blank = match tab {
-        Tab::Activity => look.activities.is_empty() && profile.recent.is_empty(),
+        Tab::Activity => {
+            look.activities.is_empty()
+                && profile.recent.is_empty()
+                && crate::people::voice_spot(ctx.state, &profile.id).is_none()
+        }
         Tab::Friends => profile.friends.is_empty(),
         Tab::Servers => profile.servers.is_empty(),
         Tab::Board | Tab::Wishlist => false,
@@ -243,8 +254,31 @@ pub(super) fn tab_page<'a>(
         Tab::Board => board_tab(ctx, shown, inks),
         Tab::Wishlist => wishlist_tab(ctx, shown, inks),
         Tab::Friends => {
+            // Yapfast's own: a search over a long list of mutual friends,
+            // by name; a right click opens someone's menu, as anywhere.
+            let search = ctx.profiles.friend_search.trim().to_lowercase();
             let mut list = column![];
+            if profile.friends.len() > 8 {
+                list = list.push(
+                    container(
+                        iced::widget::text_input(
+                            "Search mutual friends",
+                            &ctx.profiles.friend_search,
+                        )
+                        .on_input(|words| Message::Profile(Event::FriendSearch(words)))
+                        .size(14)
+                        .padding([6, 10]),
+                    )
+                    .padding(Padding {
+                        bottom: 8.0,
+                        ..Padding::ZERO
+                    }),
+                );
+            }
             for (index, friend) in profile.friends.iter().enumerate() {
+                if !crate::profile::friend_found(&search, &friend.name) {
+                    continue;
+                }
                 let presence = look.presences.get(index).copied();
                 let face = list_face(
                     ctx,
@@ -254,12 +288,16 @@ pub(super) fn tab_page<'a>(
                     presence,
                     inks,
                 );
-                list = list.push(list_row(
-                    face,
-                    &friend.name,
-                    None,
-                    inks,
-                    Message::Profile(Event::Friend(friend.id.clone())),
+                let id = friend.id.clone();
+                list = list.push(crate::widgets::RightPress::new(
+                    list_row(
+                        face,
+                        &friend.name,
+                        None,
+                        inks,
+                        Message::Profile(Event::Friend(friend.id.clone())),
+                    ),
+                    move |at| Message::PersonMenu(id.clone(), at),
                 ));
             }
             list.into()
@@ -279,8 +317,19 @@ pub(super) fn tab_page<'a>(
             list.into()
         }
     };
+    let content = container(content).width(Length::Fill).padding(Padding {
+        right: 14.0,
+        bottom: 6.0,
+        ..Padding::ZERO
+    });
     scroll_view(content)
         .height(Length::Fill)
+        .on_scroll(|viewport| {
+            Message::Profile(Event::TabScrolled(
+                viewport.absolute_offset().y,
+                viewport.bounds().height,
+            ))
+        })
         .style(scrollbar(ctx.look.theme))
         .into()
 }
@@ -395,6 +444,10 @@ fn activity_tab<'a>(
     let look = &shown.look;
     let profile = look.profile();
     let mut list = column![].spacing(8);
+    // The call they're in comes first, as Discord's Activity tab has it.
+    if let Some(card) = crate::profile::activity::voice_card(ctx, &profile.id, inks, false) {
+        list = list.push(activity_tile(card, inks));
+    }
     for activity in &look.activities {
         list = list.push(activity_tile(
             crate::profile::activity::activity_card_view(ctx, activity, inks, None, true, look.bot),
@@ -430,11 +483,25 @@ fn activity_tab<'a>(
         }
         if let Some(at) = entry.at {
             let music = if entry.music { "\u{266b} " } else { "" };
-            lines = lines.push(
+            // A game: a controller before when, and its streak of days, as
+            // Discord's row.
+            let mut when = row![].spacing(4).align_y(Alignment::Center);
+            if entry.game {
+                when = when.push(ctx.look.glyph(Icon::Gamepad, 12, inks.ink3));
+            }
+            when = when.push(
                 text(format!("{music}{}", time_ago(at)))
                     .size(12)
                     .color(inks.ink3),
             );
+            if let Some(days) = entry.streak {
+                when = when.push(
+                    text(format!("\u{26a1} {days}x Streak"))
+                        .size(12)
+                        .color(inks.ink3),
+                );
+            }
+            lines = lines.push(when);
         }
         list = list.push(
             container(
@@ -472,7 +539,68 @@ fn board_tab<'a>(ctx: crate::ctx::Ctx<'a>, shown: &'a Shown, inks: &Inks) -> Ele
     if profile.widgets.is_empty() {
         return note(inks.ink3, "Nothing on the board yet.");
     }
-    board_cards(ctx, shown, inks, column![].spacing(12)).into()
+    board_cards(
+        ctx,
+        shown,
+        inks,
+        column![].spacing(12),
+        &ctx.profiles.expanded_widgets,
+        false,
+    )
+    .into()
+}
+
+/// A game's tag in sentence case, as Discord's pills: `looking_for_tips`
+/// reads "Looking for tips".
+pub(crate) fn game_tag(tag: &str) -> String {
+    let words = tag.replace('_', " ");
+    let mut letters = words.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
+}
+
+/// How Discord's client lays out a widget of games: Favorite Game and
+/// Games in Rotation as cards, with what was said and the tags beside the
+/// cover, Want to Play and Games I Like as a grid of covers. Each shows its
+/// first `preview` games until expanded, and holds at most `most`.
+struct BoardLayout {
+    details: bool,
+    preview: usize,
+    most: usize,
+}
+
+fn board_layout(widget: &ProfileWidget) -> BoardLayout {
+    let (details, preview, most) = match widget.title.as_str() {
+        "Favorite Game" => (true, 1, 1),
+        "Games in Rotation" => (true, 2, 5),
+        _ => (false, 8, 20),
+    };
+    BoardLayout {
+        details,
+        preview,
+        most,
+    }
+}
+
+fn board_games(widget: &ProfileWidget, expanded: bool) -> &[ProfileGame] {
+    if expanded {
+        &widget.games
+    } else {
+        &widget.games[..widget.games.len().min(board_layout(widget).preview)]
+    }
+}
+
+pub(super) fn board_picture_urls<'a>(
+    widgets: &'a [ProfileWidget],
+    expanded: &'a HashSet<usize>,
+) -> impl Iterator<Item = String> + 'a {
+    widgets.iter().enumerate().flat_map(|(index, widget)| {
+        board_games(widget, expanded.contains(&index))
+            .iter()
+            .filter_map(|game| game.icon.clone())
+    })
 }
 
 /// The board's widgets, each with its games, after what `list` holds.
@@ -481,19 +609,42 @@ fn board_cards<'a>(
     shown: &'a Shown,
     inks: &Inks,
     mut list: Column<'a, Message>,
+    expanded: &HashSet<usize>,
+    in_editor: bool,
 ) -> Column<'a, Message> {
     let profile = shown.look.profile();
     let tile = inks.tile;
-    for widget in &profile.widgets {
-        let mut card = column![
+    for (index, widget) in profile.widgets.iter().enumerate() {
+        let is_expanded = expanded.contains(&index);
+        let visible = board_games(widget, is_expanded);
+        let layout = board_layout(widget);
+        let details = layout.details;
+        let mut heading = column![
             text(widget.title.as_str())
-                .size(14)
+                .size(13)
                 .font(SEMIBOLD)
                 .color(inks.ink)
                 .wrapping(text::Wrapping::None)
         ]
-        .spacing(10);
-        for game in &widget.games {
+        .spacing(2);
+        // The client's subtitle while editing a widget that has games.
+        if in_editor && widget.lists_games && !widget.games.is_empty() {
+            let hint = if layout.most == 1 {
+                "Choose 1 game".to_owned()
+            } else {
+                format!("Add up to {} games", layout.most)
+            };
+            heading = heading.push(text(hint).size(12).color(inks.ink2));
+        }
+        let mut card = column![heading].spacing(10);
+        if widget.lists_games && !details {
+            let mut grid = row![].spacing(10);
+            for game in visible {
+                grid = grid.push(board_cover(ctx, shown, game, inks));
+            }
+            card = card.push(container(grid.wrap().vertical_spacing(10)).max_width(358));
+        }
+        for game in visible.iter().filter(|_| details) {
             let mut words = column![
                 text(game.name.as_str())
                     .size(13)
@@ -505,22 +656,41 @@ fn board_cards<'a>(
             if let Some(comment) = &game.comment {
                 words = words.push(text(comment.as_str()).size(12).color(inks.ink2));
             }
+            // How they play it, in Discord's words, as small pills in
+            // sentence case.
+            if !game.tags.is_empty() {
+                let pill = inks.tile;
+                let mut tags = row![].spacing(4);
+                for tag in &game.tags {
+                    tags = tags.push(
+                        container(text(game_tag(tag)).size(11).color(inks.ink2))
+                            .padding([2, 6])
+                            .style(move |_| rounded(pill, 8)),
+                    );
+                }
+                words = words.push(tags.wrap().vertical_spacing(4));
+            }
             card = card.push(
-                row![
-                    showcase(
-                        ctx,
-                        shown,
-                        game.icon.as_deref(),
-                        &game.name,
-                        44.0,
-                        16.0,
-                        inks
-                    ),
-                    words
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                row![board_cover(ctx, shown, game, inks), words]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
             );
+        }
+        if board_games(widget, false).len() < widget.games.len() {
+            let event = if in_editor {
+                Event::Editor(super::editor::Event::ToggleBoardWidget(index))
+            } else {
+                Event::ToggleBoardWidget(index)
+            };
+            card = card.push(super::editor::link_text(
+                if is_expanded {
+                    "Show less"
+                } else {
+                    "Show more"
+                },
+                inks.ink2,
+                Message::Profile(event),
+            ));
         }
         if !widget.lists_games {
             card = card.push(
@@ -537,6 +707,64 @@ fn board_cards<'a>(
         );
     }
     list
+}
+
+fn board_cover<'a>(
+    ctx: crate::ctx::Ctx<'a>,
+    shown: &Shown,
+    game: &'a ProfileGame,
+    inks: &Inks,
+) -> Element<'a, Message> {
+    let size = Size::new(82.0, 110.0);
+    let well = inks.field;
+    let face: Element<'a, Message> = game
+        .icon
+        .as_deref()
+        .and_then(|url| crate::profile::profile_picture(ctx, shown, url, 82, 110, true))
+        .map(|picture| Pic::new(picture, size).radius(8.0).into())
+        .unwrap_or_else(|| {
+            container(
+                text(game.name.as_str())
+                    .size(12)
+                    .font(MEDIUM)
+                    .color(inks.ink2),
+            )
+            .padding(6)
+            .center_x(size.width)
+            .center_y(size.height)
+            .clip(true)
+            .style(move |_| rounded(well, 8))
+            .into()
+        });
+    let theme = ctx.look.theme;
+    let label = text(game.name.as_str())
+        .size(13)
+        .font(SEMIBOLD)
+        .color(theme.token_colour("on-tooltip", theme.text));
+    let mut details = column![label].spacing(3);
+    if let Some(comment) = &game.comment {
+        details = details.push(text(comment.as_str()).size(12).color(theme.muted));
+    }
+    if !game.tags.is_empty() {
+        let tags = game
+            .tags
+            .iter()
+            .map(|tag| game_tag(tag))
+            .collect::<Vec<_>>();
+        details = details.push(text(tags.join(" · ")).size(12).color(theme.muted));
+    }
+    tooltip(
+        face,
+        crate::controls::tip_wrap(
+            theme,
+            container(details)
+                .max_width(230)
+                .padding([6, 9])
+                .style(crate::controls::tip_style(theme)),
+        ),
+        tooltip::Position::Top,
+    )
+    .into()
 }
 
 /// Their wishlist, three to a row.
@@ -622,6 +850,7 @@ pub(super) fn editor_tab_page<'a>(
     tab: Tab,
     inks: &Inks,
     board: Option<&'static str>,
+    expanded: &HashSet<usize>,
 ) -> Element<'a, Message> {
     let look = &shown.look;
     let profile = look.profile();
@@ -634,8 +863,12 @@ pub(super) fn editor_tab_page<'a>(
     let page = match tab {
         Tab::Activity => {
             let mut list = column![heading("Current activity".to_owned())].spacing(10);
-            if look.activities.is_empty() {
+            let voice = crate::profile::activity::voice_card(ctx, &profile.id, inks, false);
+            if look.activities.is_empty() && voice.is_none() {
                 list = list.push(note(inks.ink3, "Nothing going on right now."));
+            }
+            if let Some(card) = voice {
+                list = list.push(activity_tile(card, inks));
             }
             for activity in &look.activities {
                 list = list.push(activity_tile(
@@ -660,7 +893,7 @@ pub(super) fn editor_tab_page<'a>(
                     list = list.push(soon());
                 }
             }
-            board_cards(ctx, shown, inks, list)
+            board_cards(ctx, shown, inks, list, expanded, true)
         }
         Tab::Wishlist => {
             let items = match &profile.wishlist {
@@ -685,7 +918,16 @@ pub(super) fn editor_tab_page<'a>(
         }
         Tab::Friends | Tab::Servers => return tab_page(ctx, shown, tab, inks),
     };
-    scroll_view(page)
+    let page = if tab == Tab::Board {
+        page.padding(Padding {
+            right: 14.0,
+            bottom: 6.0,
+            ..Padding::ZERO
+        })
+    } else {
+        page
+    };
+    scroll_view(page.width(Length::Fill))
         .height(Length::Fill)
         .style(scrollbar(ctx.look.theme))
         .into()

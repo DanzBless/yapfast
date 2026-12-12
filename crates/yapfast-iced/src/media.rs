@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use iced::{
-    Alignment, Color, Element, Length, Rectangle, Size,
+    Alignment, Color, Element, Length, Rectangle, Size, Vector,
     widget::{Space, container, stack, text},
 };
 use yapfast_core::chat::{self, Attachment, Picture, Placement};
@@ -41,9 +41,12 @@ pub struct Shot<'a> {
     pub picture: Option<&'a Arc<Picture>>,
     pub size: Size,
     pub fit: Fit,
+    pub animation_kind: crate::layout::AnimationKind,
     pub radius: f32,
     /// Under a spoiler's cover.
     pub covered: bool,
+    /// What the cover says in place of "SPOILER", when a plugin covers it.
+    pub words: Option<&'a str>,
     /// Its ground shows behind it while it comes, and behind a picture
     /// with see-through parts; a sticker has none.
     pub ground: bool,
@@ -55,10 +58,17 @@ impl<'a> Shot<'a> {
             picture,
             size,
             fit: Fit::Cover,
+            animation_kind: crate::layout::AnimationKind::Gif,
             radius: 0.0,
             covered: false,
+            words: None,
             ground: true,
         }
+    }
+
+    pub fn animation_kind(mut self, kind: crate::layout::AnimationKind) -> Self {
+        self.animation_kind = kind;
+        self
     }
 
     pub fn fit(mut self, fit: Fit) -> Self {
@@ -73,6 +83,12 @@ impl<'a> Shot<'a> {
 
     pub fn covered(mut self, covered: bool) -> Self {
         self.covered = covered;
+        self
+    }
+
+    /// The words on its cover, when they aren't "SPOILER".
+    pub fn worded(mut self, words: Option<&'a str>) -> Self {
+        self.words = words;
         self
     }
 
@@ -195,13 +211,27 @@ impl<'a> crate::ctx::Ctx<'a> {
     /// A picture in its box: the core's own pixels when it fills the box
     /// at its own size, else a copy at the box's size (made off the window's
     /// thread, its ground showing until then); a moving one plays.
-    pub fn shot(self, shot: Shot<'_>) -> Element<'a, Message> {
+    pub fn shot(self, shot: Shot<'a>) -> Element<'a, Message> {
+        let size = shot.size;
+        self.shot_in(shot, size, false)
+    }
+
+    /// A picture at its box's size in the middle of `viewport`, drawn from
+    /// the core's own pixels: the picture viewer's while it zooms, which
+    /// scales it as it draws.
+    pub fn shot_centered(self, shot: Shot<'a>, viewport: Size) -> Element<'a, Message> {
+        self.shot_in(shot, viewport, true)
+    }
+
+    fn shot_in(self, shot: Shot<'a>, viewport: Size, zoomed: bool) -> Element<'a, Message> {
         let Shot {
             picture,
             size,
             fit,
+            animation_kind,
             radius,
             covered,
+            words,
             ground,
         } = shot;
         let shown = picture.filter(|picture| picture.width > 0 && picture.height > 0);
@@ -227,6 +257,31 @@ impl<'a> crate::ctx::Ctx<'a> {
             }
             _ => Rectangle::with_size(size),
         };
+        let plays = self.plays_kind(animation_kind);
+        let hover = self.plays_on_hover();
+        if zoomed {
+            let Some(picture) = shown else {
+                return Space::new()
+                    .width(viewport.width)
+                    .height(viewport.height)
+                    .into();
+            };
+            let at = at
+                + Vector::new(
+                    (viewport.width - size.width) / 2.0,
+                    (viewport.height - size.height) / 2.0,
+                );
+            let inner: Element<'_, Message> = if picture.animation.is_some() && plays {
+                self.pictures
+                    .animated(picture, viewport, at, false, self.media_look())
+                    .still(hover.then(|| self.own_size(picture)))
+                    .on_hover(hover)
+                    .into()
+            } else {
+                Pic::new(self.own_size(picture), viewport).at(at).into()
+            };
+            return inner;
+        }
         let (width, height) = (at.width as u32, at.height as u32);
         // The window's pixels it covers, which a copy is made at.
         let pixels = (self.pixels(width), self.pixels(height));
@@ -255,11 +310,31 @@ impl<'a> crate::ctx::Ctx<'a> {
                     None => Space::new().width(size.width).height(size.height).into(),
                 }
             }
-            Some(picture) if picture.animation.is_some() && self.plays => self
-                .pictures
-                .animated(picture, size, at, fit == Fit::Cover, self.media_look())
-                .radius(radius)
-                .into(),
+            Some(picture) if picture.animation.is_some() && plays => {
+                let cover = fit == Fit::Cover;
+                // Played on hover, the still showing otherwise, made as a
+                // still picture's copy is: by the fitter, let go of once no
+                // view shows it.
+                let still = if !hover {
+                    None
+                } else if [(width, height), pixels].contains(&(picture.width, picture.height)) {
+                    Some(self.own_size(picture))
+                } else {
+                    self.pictures.fitter.borrow_mut().get(
+                        picture,
+                        pixels.0,
+                        pixels.1,
+                        cover,
+                        self.media_look(),
+                    )
+                };
+                self.pictures
+                    .animated(picture, size, at, cover, self.media_look())
+                    .radius(radius)
+                    .still(still)
+                    .on_hover(hover)
+                    .into()
+            }
             // At its own size in the view or in the window's pixels, the
             // core's own pixels: one made at the view's size is left for the
             // renderer to stretch to the zoom, rather than copied here on the
@@ -291,7 +366,7 @@ impl<'a> crate::ctx::Ctx<'a> {
         };
         let mut layers = stack![inner].width(size.width).height(size.height);
         if covered {
-            layers = layers.push(self.spoiler_cover(radius));
+            layers = layers.push(self.spoiler_cover(radius, words));
         }
         let boxed = container(layers).width(size.width).height(size.height);
         if !ground || hidden {
@@ -302,14 +377,19 @@ impl<'a> crate::ctx::Ctx<'a> {
     }
 
     /// A spoiler's cover over a picture: the picture dimmed, "SPOILER" on a
-    /// pill.
-    pub fn spoiler_cover(self, radius: f32) -> Element<'a, Message> {
+    /// pill, or the words a plugin's cover gave.
+    pub fn spoiler_cover(self, radius: f32, words: Option<&'a str>) -> Element<'a, Message> {
         container(
-            container(text("SPOILER").size(13).font(BOLD).color(Color::WHITE))
-                .padding([0, 12])
-                .height(28)
-                .align_y(Alignment::Center)
-                .style(|_| rounded(crate::style::SMOKE, 14)),
+            container(
+                text(words.unwrap_or("SPOILER"))
+                    .size(self.look.theme.type_size("small", 13.0))
+                    .font(self.look.theme.font("small", BOLD))
+                    .color(Color::WHITE),
+            )
+            .padding([0, 12])
+            .height(28)
+            .align_y(Alignment::Center)
+            .style(|_| rounded(crate::style::SMOKE, 14)),
         )
         .center(Length::Fill)
         .style(move |_| rounded(COVER_DIM, radius))

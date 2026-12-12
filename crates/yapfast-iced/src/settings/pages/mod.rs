@@ -1,50 +1,102 @@
 //! Settings' pages of switches and choices: My account, Messages,
-//! Notifications, Sounds, Advanced, About, Discord and Game Activity; and
-//! what their preferences do when changed.
+//! Accessibility, Notifications, Sounds, Advanced, About, Discord and Game
+//! Activity; and what their preferences do when changed.
 
-use iced::Element;
+use iced::{
+    Alignment, Element, Length, Padding,
+    widget::{column, container, row, text},
+};
 use yapfast_core::{
     application::Action,
     sounds::{Sound, SoundSet},
 };
 
-use super::{Event, Page, Settings};
+use super::{Event, Key, Page, Settings};
 use crate::{
     app::Message,
     ctx::{Cx, Pref as Shown, Request},
-    form::switch,
-    layout::Animate,
+    desktop::Autostart,
+    fonts::BOLD,
+    layout::{Animate, AnimationKind},
 };
 
 mod about;
+mod accessibility;
+pub(super) use accessibility::choose_reduced_motion;
+pub use accessibility::system_motion;
 mod account;
-pub(super) use account::BLOCKED_STEP;
+pub(super) use account::{BLOCKED_STEP, USERNAME_FIELD};
 mod advanced;
+mod connected_apps;
+pub use connected_apps::{AppsEvent, AppsView};
 mod discord;
 mod games;
 pub use games::{block_game, open_detected_games_menu};
+mod language_time;
 mod messages;
 mod notifications;
-mod sounds;
+mod plugins;
+pub(super) mod profiles;
+mod streamer;
+#[cfg(all(test, feature = "plugins"))]
+pub use plugins::BringEvent;
+#[cfg(all(test, feature = "plugins"))]
+pub use plugins::DevTab;
+#[cfg(all(test, feature = "plugins"))]
+pub use plugins::MarketSort;
+pub use plugins::PluginEvent;
+pub(super) use plugins::PluginPage;
+#[cfg(feature = "plugins")]
+pub use plugins::Tab;
+#[cfg(feature = "plugins")]
+pub(in crate::settings) use plugins::plugin_dialog;
+#[cfg(feature = "plugins")]
+pub use plugins::{INSTALLED_SEARCH as PLUGIN_SEARCH, marketplace_pictures, searches_installed};
+#[cfg(feature = "plugins")]
+pub use plugins::{found_row, found_settings, reveal as reveal_setting};
+pub(super) mod sounds;
+mod window;
+pub use sounds::entrance_pictures;
 
-/// The choices of Messages' animations, of the date's order, of the sound
-/// set and of the text's size, in the order they show.
-const ANIMATES: [Animate; 3] = [Animate::Focused, Animate::Always, Animate::Never];
+/// The choices of Accessibility's animations, in the order they show.
+const ANIMATES: [Animate; 4] = [
+    Animate::Focused,
+    Animate::Always,
+    Animate::Never,
+    Animate::Hover,
+];
 
 /// A preference changed, by a switch, a choice or a slider (with whether
 /// the slider was let go, when it's kept).
 #[derive(Clone, Debug)]
 pub enum Pref {
-    TwelveHour(bool),
+    TimeFormat(Option<bool>),
     Seconds(bool),
     DateFormat(usize),
-    TextSize(usize),
+    /// Accessibility's text size in chat, in pixels, as it's dragged; and
+    /// kept, as the slider is let go.
+    TextPx(u8),
+    KeepTextPx,
     Animate(usize),
+    AnimateKind(AnimationKind, bool),
+    ReducedMotion(bool),
+    ScrollSpeed(usize),
+    /// Accessibility's Chat Message Display: Compact, or Default.
+    CompactDisplay(bool),
+    /// Space Between Message Groups, in pixels, as its slider moves;
+    /// none, the display's own again.
+    GroupSpacing(Option<u8>),
+    /// Messages' Show user avatars, in Compact.
+    CompactAvatars(bool),
+    SyncReducedMotion(bool),
     LinkPreviews(bool),
     CollapseLong(bool),
     PeekChannels(bool),
+    ReactionDigits(bool),
     DmSearchSwitcher(bool),
     BoostGems(bool),
+    BoostGoal(bool),
+    PlainFolderIcons(bool),
     ShareTyping(bool),
     ReplyPing(bool),
     StripTracking(bool),
@@ -55,11 +107,13 @@ pub enum Pref {
     SoundVolume(u32, bool),
     AdjustEach(bool),
     EachSound(usize, u32, bool),
-    PlaySound(usize),
     GpuRendering(bool),
     GpuEncoding(bool),
+    EnhancedLivePreview(bool),
+    HideShareCursor(bool),
     CloseToTray(bool),
     MultipleWindows(bool),
+    LogLevel(yapfast_core::logging::LogLevel),
     DeveloperMode(bool),
     ShowHiddenChannels(bool),
     SyncReads(bool),
@@ -67,9 +121,52 @@ pub enum Pref {
     HideBlocked(bool),
     CheckUpdates(bool),
     Nightlies(bool),
-    StartOnSignIn(bool),
+    OpenOnStartup(bool),
+    StartMinimized(bool),
     DiscordLinks(bool),
     SystemTitleBar(bool),
+    /// Appearance's Submenus.
+    SubmenusBeside(bool),
+    SubmenusSlide(bool),
+    DiscordBar(bool),
+    SeeThrough(See),
+    Network(Net),
+}
+
+/// Appearance's See-through settings. The sliders' values show as they're
+/// dragged and are kept, and the window made again if it must be, once
+/// they're let go.
+#[derive(Clone, Debug)]
+pub enum See {
+    /// The theme's window look, or the person's own.
+    Follow(bool),
+    Amount(u8),
+    Tint(u8),
+    Let,
+    Look(usize),
+    Edges(bool),
+    Grain(bool),
+    EachPane(bool),
+    Backdrop(usize),
+}
+
+/// Advanced's Network settings: what they say as they're typed or dragged.
+#[derive(Clone, Debug)]
+pub enum Net {
+    Prime(bool),
+    Packets(String),
+    Extra(String),
+    Delay(u32),
+    Proxy(String),
+}
+
+/// What the "Change your username" dialog holds while open; `submitted`
+/// once Done sent it, so the dialog closes when Discord takes it.
+#[derive(Clone, Debug, Default)]
+pub struct UsernameDraft {
+    pub username: String,
+    pub password: String,
+    pub submitted: bool,
 }
 
 /// My account's and the Discord page's buttons.
@@ -77,10 +174,17 @@ pub enum Pref {
 pub enum AccountEvent {
     Reconnect,
     CustomStatus,
+    EditUsername,
+    CancelUsername,
+    UsernameInput(String),
+    PasswordInput(String),
+    SaveUsername,
     SignOut,
     Unlink,
     Unblock(String),
     MoreBlocked,
+    Unignore(String),
+    MoreIgnored,
     Open(&'static str),
 }
 
@@ -98,11 +202,24 @@ pub struct GameDraft {
     pub blocked_invalid: bool,
 }
 
+/// The Game Activity fields an executable can be browsed for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameField {
+    /// A custom game's executable.
+    Custom,
+    /// A program never shown as a game.
+    Blocked,
+}
+
 #[derive(Clone, Debug)]
 pub enum GameEvent {
     Show(bool),
     Executable(String),
     Name(String),
+    /// The system's file dialog opens to choose an executable for a field,
+    /// and what it gave: the executable as kept (`games::picked_executable`).
+    Browse(GameField),
+    Picked(GameField, String),
     Edit(usize),
     Remove(usize),
     Save,
@@ -127,10 +244,16 @@ impl Settings {
     pub(in crate::settings) fn pref(&mut self, pref: Pref, cx: &mut Cx<'_>) {
         let prefs = &mut cx.layout.prefs;
         match pref {
-            Pref::TwelveHour(on) => {
-                prefs.twelve_hour_clock = on;
+            Pref::LogLevel(level) => {
+                self.open = None;
+                prefs.log_level = Some(level);
+                yapfast_core::logging::set_desktop_level(level);
+                cx.keep("log_level", level);
+            }
+            Pref::TimeFormat(choice) => {
+                prefs.twelve_hour_clock = choice;
                 prefs.apply_clock();
-                cx.keep("twelve_hour_clock", on);
+                cx.keep("twelve_hour_clock", choice);
                 cx.request(Request::Changed(Shown::Clock));
             }
             Pref::Seconds(on) => {
@@ -139,21 +262,75 @@ impl Settings {
                 cx.request(Request::Changed(Shown::Clock));
             }
             Pref::DateFormat(index) => {
+                self.open = None;
                 prefs.date_format = Some(index as i32);
                 prefs.apply_clock();
                 cx.keep("date_format", index);
                 cx.request(Request::Changed(Shown::Clock));
             }
-            Pref::TextSize(index) => {
-                prefs.text_size = Some(index as i32);
-                cx.keep("text_size", index);
-                cx.request(Request::Changed(Shown::Rows));
+            Pref::TextPx(px) => {
+                let px = crate::layout::nearest_text_size(px);
+                if prefs.text_px() != px {
+                    prefs.chat_text_size = Some(px);
+                    cx.request(Request::Changed(Shown::Rows));
+                }
+            }
+            // Kept as it's let go; the drag only shows it.
+            Pref::KeepTextPx => {
+                if let Some(px) = prefs.chat_text_size {
+                    cx.keep("chat_text_size", px);
+                }
             }
             Pref::Animate(index) => {
-                let animate = ANIMATES[index.min(2)];
+                self.open = None;
+                let animate = ANIMATES[index.min(ANIMATES.len() - 1)];
                 prefs.animate = animate;
                 cx.keep("animate", animate);
+                // Chosen again: reduced motion no longer stills them.
+                if cx.layout.animate_stilled {
+                    cx.layout.animate_stilled = false;
+                    cx.keep("animate_stilled", false);
+                }
             }
+            Pref::AnimateKind(kind, on) => {
+                let key = kind.set(prefs, on);
+                cx.keep(key, on);
+            }
+            Pref::ScrollSpeed(index) => {
+                if let Some(&speed) = crate::layout::SCROLL_SPEEDS.get(index) {
+                    prefs.scroll_speed = Some(speed);
+                    cx.keep("scroll_speed", speed);
+                }
+            }
+            // A display chosen takes its own spacing again, as Discord's
+            // client sets the spacing back to unset with it.
+            Pref::CompactDisplay(on) => {
+                let spaced = prefs.message_group_spacing.take().is_some();
+                if prefs.message_display_compact != on || spaced {
+                    prefs.message_display_compact = on;
+                    cx.keep("message_display_compact", on);
+                    if spaced {
+                        cx.keep("message_group_spacing", serde_json::Value::Null);
+                    }
+                    cx.request(Request::Changed(Shown::Rows));
+                }
+            }
+            Pref::GroupSpacing(px) => {
+                if px.is_none_or(|px| crate::layout::GROUP_SPACINGS.contains(&px))
+                    && prefs.group_spacing() != px
+                {
+                    prefs.message_group_spacing = px;
+                    cx.keep("message_group_spacing", px);
+                    cx.request(Request::Changed(Shown::Rows));
+                }
+            }
+            Pref::CompactAvatars(on) => {
+                prefs.display_compact_avatars = on;
+                cx.keep("display_compact_avatars", on);
+                cx.request(Request::Changed(Shown::Rows));
+            }
+            Pref::ReducedMotion(on) => accessibility::choose_reduced_motion(cx, on),
+            Pref::SyncReducedMotion(on) => accessibility::sync_reduced_motion(cx, on),
             Pref::LinkPreviews(on) => {
                 prefs.link_previews = Some(on);
                 cx.keep("link_previews", on);
@@ -168,6 +345,10 @@ impl Settings {
                 cx.layout.peek_channels = on;
                 cx.keep("peek_channels", on);
             }
+            Pref::ReactionDigits(on) => {
+                cx.layout.reaction_digits = on;
+                cx.keep("reaction_digits", on);
+            }
             Pref::DmSearchSwitcher(on) => {
                 cx.layout.dm_search_switcher = on;
                 cx.keep("dm_search_switcher", on);
@@ -176,6 +357,16 @@ impl Settings {
                 prefs.boost_gems = Some(on);
                 cx.keep("boost_gems", on);
                 cx.request(Request::Changed(Shown::Roster));
+            }
+            Pref::BoostGoal(on) => {
+                prefs.boost_goal = Some(on);
+                cx.keep("boost_goal", on);
+                cx.request(Request::Changed(Shown::Sidebar));
+            }
+            Pref::PlainFolderIcons(on) => {
+                prefs.plain_folder_icons = on;
+                cx.keep("plain_folder_icons", on);
+                cx.request(Request::Changed(Shown::Sidebar));
             }
             Pref::ShareTyping(on) => {
                 prefs.share_typing = Some(on);
@@ -205,10 +396,16 @@ impl Settings {
                 cx.keep("flash_taskbar", on);
             }
             Pref::SoundSet(index) => {
+                self.open = None;
                 let set = SoundSet::ALL[index.min(SoundSet::ALL.len() - 1)];
                 cx.layout.voice.sound_set = set;
                 cx.keep("sound_set", set);
-                try_sound(cx, Sound::ALL[0]);
+                yapfast_core::sounds::play(
+                    set,
+                    Sound::Join,
+                    cx.layout.voice.sound_gain(Sound::Join),
+                    cx.state().voice.speaker.as_deref(),
+                );
             }
             Pref::SoundVolume(value, done) => {
                 cx.layout.voice.sound_volume = Some(value.min(200) as u8);
@@ -236,11 +433,6 @@ impl Settings {
                     try_sound(cx, sound);
                 }
             }
-            Pref::PlaySound(index) => {
-                if let Some(&sound) = Sound::ALL.get(index) {
-                    try_sound(cx, sound);
-                }
-            }
             Pref::GpuRendering(on) => {
                 prefs.gpu_rendering = on;
                 cx.keep("gpu_rendering", on);
@@ -249,6 +441,16 @@ impl Settings {
                 cx.layout.voice.gpu_encoding = Some(on);
                 yapfast_core::stream_worker::set_hardware_encoding(on);
                 cx.keep("gpu_encoding", on);
+            }
+            Pref::EnhancedLivePreview(on) => {
+                cx.layout.voice.enhanced_live_preview = on;
+                yapfast_core::stream_worker::set_enhanced_preview(on);
+                cx.keep("enhanced_live_preview", on);
+            }
+            Pref::HideShareCursor(on) => {
+                cx.layout.voice.hide_share_cursor = on;
+                yapfast_core::stream_worker::set_hide_cursor(on);
+                cx.keep("hide_share_cursor", on);
             }
             Pref::CloseToTray(on) => {
                 prefs.close_to_tray = Some(on);
@@ -293,10 +495,26 @@ impl Settings {
                 prefs.update_nightlies = on;
                 cx.keep("update_nightlies", on);
             }
-            Pref::StartOnSignIn(on) => {
-                match crate::desktop::desktop().set_autostart(on) {
-                    Ok(()) => tracing::info!(start = on, "starting at sign-in changed"),
-                    Err(error) => tracing::warn!(%error, "could not change starting at sign-in"),
+            Pref::OpenOnStartup(on) => {
+                set_autostart(match on {
+                    false => Autostart::Off,
+                    true if prefs.start_minimized => Autostart::Tray,
+                    true => Autostart::Window,
+                });
+                self.read_platform_choices(cx);
+            }
+            Pref::StartMinimized(on) => {
+                prefs.start_minimized = on;
+                cx.keep("start_minimized", on);
+                // Greyed out while the entry is off; one turned off since
+                // Settings read it stays off, keeping the choice for later.
+                let entry = crate::desktop::desktop().autostart();
+                if entry.is_some_and(|entry| entry != Autostart::Off) {
+                    set_autostart(if on {
+                        Autostart::Tray
+                    } else {
+                        Autostart::Window
+                    });
                 }
                 self.read_platform_choices(cx);
             }
@@ -313,33 +531,183 @@ impl Settings {
                 cx.keep("system_title_bar", on);
                 cx.request(Request::TitleBar(on));
             }
+            Pref::SubmenusBeside(on) => {
+                self.open = None;
+                cx.layout.submenus_beside = Some(on);
+                cx.keep("submenus_beside", on);
+            }
+            Pref::SubmenusSlide(on) => {
+                cx.layout.submenus_slide = Some(on);
+                cx.keep("submenus_slide", on);
+            }
+            Pref::DiscordBar(on) => {
+                cx.layout.discord_bar = Some(on);
+                cx.keep("discord_bar", on);
+                cx.request(Request::DiscordBar(on));
+            }
+            Pref::SeeThrough(change) => see_through(cx, change),
+            Pref::Network(change) => {
+                let network = &mut cx.layout.network;
+                match change {
+                    Net::Prime(on) => network.voice_prime = on,
+                    Net::Packets(text) => network.prime_packets = Some(text),
+                    Net::Extra(text) => network.prime_extra = text,
+                    Net::Delay(ms) => network.prime_delay_ms = Some(ms),
+                    Net::Proxy(text) => network.proxy = text,
+                }
+                // Priming counts from the next call joined; the proxy from
+                // the next start, as the connections are made then.
+                network.apply_prime();
+                let network = cx.layout.network.clone();
+                cx.keep("network", network);
+            }
         }
         cx.touch();
+    }
+}
+
+/// A See-through setting changed: the grounds shown again with it, and,
+/// once it's chosen (a slider let go), kept, with the window made again
+/// or the desktop asked again for its blur.
+fn see_through(cx: &mut Cx<'_>, change: See) {
+    use crate::see_through::{Backdrop, Look};
+    let see = &mut cx.layout.see_through;
+    let settled = match change {
+        See::Amount(amount) => {
+            see.amount = amount.min(100);
+            false
+        }
+        See::Tint(tint) => {
+            see.tint = tint.min(100);
+            false
+        }
+        See::Let => true,
+        See::Follow(on) => {
+            see.follow_theme = on;
+            true
+        }
+        See::Look(index) => {
+            see.look = Look::ALL.get(index).copied().unwrap_or_default();
+            true
+        }
+        See::Edges(on) => {
+            see.edges = on;
+            true
+        }
+        See::Grain(on) => {
+            see.grain = on;
+            true
+        }
+        See::EachPane(on) => {
+            see.each_pane = on;
+            true
+        }
+        See::Backdrop(index) => {
+            see.backdrop = Backdrop::ALL.get(index).copied().unwrap_or_default();
+            true
+        }
+    };
+    cx.request(Request::Changed(Shown::Theme));
+    if settled {
+        let see = cx.layout.see_through;
+        cx.keep("see_through", see);
+        cx.request(Request::SeeThrough);
+    }
+}
+
+/// Writes how Yapfast starts at sign-in, or removes the entry.
+fn set_autostart(mode: Autostart) {
+    match crate::desktop::desktop().set_autostart(mode) {
+        Ok(()) => tracing::info!(?mode, "starting at sign-in changed"),
+        Err(error) => tracing::warn!(%error, "could not change starting at sign-in"),
     }
 }
 
 /// One of Yapfast's sounds, to try a setting, on the call's speakers.
 fn try_sound(cx: &Cx<'_>, sound: Sound) {
     let voice = &cx.state().voice;
-    yapfast_core::sounds::play(
-        cx.layout.voice.sound_set,
-        sound,
-        cx.layout.voice.sound_gain(sound),
-        voice.speaker.as_deref(),
-    );
+    cx.layout.voice.play_sound(sound, voice.speaker.as_deref());
 }
 
 impl<'a> Page<'a> {
-    /// A switch that flips a preference.
-    fn flip(
-        self,
-        label: &'a str,
-        description: &'a str,
-        on: bool,
-        make: fn(bool) -> Pref,
-    ) -> Element<'a, Message> {
-        switch(label, on, Some(pref(make(!on))))
-            .description(description)
+    /// Sam's message, its name and the time as the clock shows it, over
+    /// `lines`, in a frame: Messages' and Accessibility's previews.
+    fn sample(self, lines: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+        let theme = self.cx.look.theme;
+        let prefs = &self.cx.layout.prefs;
+        let size = message_size(prefs);
+        let twelve = prefs.twelve_hour();
+        let clock = format!(
+            "{}{}{}",
+            if twelve { "9:41" } else { "21:41" },
+            if prefs.clock_seconds { ":05" } else { "" },
+            if twelve { " PM" } else { "" }
+        );
+        let edge = theme.line;
+        let framed = move |inside: Element<'a, Message>| -> Element<'a, Message> {
+            container(inside)
+                .padding(16)
+                .width(Length::Fill)
+                .style(move |_| iced::widget::container::Style {
+                    border: crate::style::edge(edge, 8.0),
+                    ..Default::default()
+                })
+                .into()
+        };
+        // In Compact, as its messages: the time, the avatar if shown, the
+        // name, then the words on its line, the rest under the text column.
+        if prefs.message_display_compact {
+            let mut lines = lines.into_iter();
+            let mut first = row![
+                text(clock)
+                    .size(size * 0.6875)
+                    .color(theme.muted)
+                    .wrapping(iced::widget::text::Wrapping::None)
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            if prefs.display_compact_avatars {
+                first =
+                    first.push(
+                        self.cx
+                            .avatar(None, "Sam", size.round(), size.round() / 2.0, 1.0),
+                    );
+            }
+            first = first
+                .push(text("Sam").size(size).font(BOLD).color(theme.text))
+                .push(lines.next());
+            let rest = column(lines)
+                .spacing(3)
+                .padding(Padding::ZERO.left(crate::message::COMPACT_INDENT));
+            return framed(column![first, rest].spacing(3).into());
+        }
+        let name = row![
+            text("Sam").size(size).font(BOLD).color(theme.text),
+            text(clock).size(size - 3.0).color(theme.muted)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        container(
+            row![
+                container(self.cx.avatar(None, "Sam", 40.0, 20.0, 1.0)).align_top(Length::Shrink),
+                column(std::iter::once(name.into()).chain(lines))
+                    .spacing(3)
+                    .width(Length::Fill)
+            ]
+            .spacing(16),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(move |_| iced::widget::container::Style {
+            border: crate::style::edge(edge, 8.0),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    /// A setting's row with a switch that flips a preference.
+    pub(super) fn flip(self, key: Key, on: bool, make: fn(bool) -> Pref) -> Element<'a, Message> {
+        self.switch(key, on, Some(pref(make(!on))))
             .view(self.cx.look)
     }
 }
@@ -348,11 +716,7 @@ fn account_message(event: AccountEvent) -> Message {
     crate::app::settings(Event::Account(event))
 }
 
-/// Messages' text at a size: 14 px small, 15 default, 18 large.
-pub fn message_size(text_size: Option<i32>) -> f32 {
-    match text_size {
-        Some(0) => 14.0,
-        Some(2) => 18.0,
-        _ => 15.0,
-    }
+/// Messages' text size, as Accessibility's text size in chat chose it.
+pub fn message_size(prefs: &crate::layout::Prefs) -> f32 {
+    f32::from(prefs.text_px())
 }

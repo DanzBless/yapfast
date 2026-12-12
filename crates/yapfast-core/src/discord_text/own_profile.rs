@@ -140,6 +140,8 @@ pub(super) fn command(
                             picture: entry.picture,
                             music: entry.music,
                             at: entry.at,
+                            game: entry.game,
+                            streak: entry.streak,
                         })
                         .collect(),
                     Err(error) => {
@@ -238,6 +240,28 @@ pub(super) fn command(
                 let _ = events.send(Event::ProfileSaved { server, result });
             });
         }
+        DiscordCommand::ChangeUsername { username, password } => {
+            let Ok(discord) = discord else {
+                let _ = events.send(Event::UsernameChanged(Err(NOT_DISCORD.into())));
+                return None;
+            };
+            let discord = discord.clone();
+            tokio::spawn(async move {
+                // Discord's client asks for two-factor authentication on
+                // any request Discord holds back for it, this one too.
+                let result = discord
+                    .stepping_up(|| discord.change_username(&username, &password))
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(
+                            error = format!("{error:#}"),
+                            "could not change Discord username"
+                        );
+                        error.to_string()
+                    });
+                let _ = events.send(Event::UsernameChanged(result));
+            });
+        }
         other => return Some(Command::Discord(other)),
     }
     None
@@ -257,6 +281,7 @@ fn asked_widget(widget: &crate::chat::ProfileWidget) -> yapfast_discord::widgets
                 comment: None,
                 name: game.name.clone(),
                 icon: game.icon.clone(),
+                tags: game.tags.clone(),
             })
             .collect(),
     }
@@ -280,6 +305,7 @@ fn named_widget(
                 name: named.name,
                 icon: named.icon,
                 comment: game.comment,
+                tags: game.tags,
             })
             .collect(),
     }

@@ -51,6 +51,49 @@ fn themed_count_pill<'a>(
     pill.style(move |_| rounded(ground, radius)).into()
 }
 
+/// Discord's pill on a capped voice channel's row: who is in it, then
+/// the limit on a stronger ground, each zero-padded to two digits, in the
+/// subtle ink whether or not the channel is full.
+fn limit_pill<'a>(theme: &crate::theme::Theme, users: usize, total: u8) -> Element<'a, Message> {
+    let ink = theme.secondary;
+    let part = |count: String, width: f32| {
+        let wide = count.chars().count() > 2;
+        container(
+            text(count)
+                .size(12)
+                .font(MEDIUM)
+                .color(ink)
+                .wrapping(text::Wrapping::None),
+        )
+        .padding([0.0, 4.0])
+        .width(if wide {
+            Length::Shrink
+        } else {
+            Length::Fixed(width)
+        })
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+    };
+    let total_ground = theme.active;
+    let total = part(format!("{total:02}"), 20.0).style(move |_| rounded(total_ground, 0.0));
+    let ground = theme.chat;
+    let line = theme.edge;
+    container(row![part(format!("{users:02}"), 28.0), total])
+        .height(20)
+        .clip(true)
+        .style(move |_| iced::widget::container::Style {
+            background: Some(ground.into()),
+            border: iced::Border {
+                color: line,
+                width: 1.0,
+                radius: 10.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
 const THREAD_INDENT: f32 = 28.0;
 /// The stem's left edge within the row, aligned under the channel icon.
 const THREAD_STEM: f32 = 16.0;
@@ -129,7 +172,7 @@ impl<'a> super::View<'a> {
                 left: 8.0,
                 ..Padding::ZERO
             })
-            .height(40)
+            .height(40.0)
             .align_y(Alignment::Center)
             .into(),
             SideRow::Browse { open } => container(self.link_row(
@@ -158,6 +201,44 @@ impl<'a> super::View<'a> {
                 .height(9)
                 .align_y(Alignment::Center)
                 .into(),
+            SideRow::VoiceStart { active, gap } => {
+                let mut start = column![
+                    container(bar(theme.line, Length::Fill, 1))
+                        .height(9)
+                        .align_y(Alignment::Center)
+                ];
+                if *active {
+                    start = start.push(self.section_label("ACTIVE NOW", 40.0));
+                }
+                if *gap {
+                    start = start.push(Space::new().height(16));
+                }
+                start.into()
+            }
+            SideRow::VoiceCategory { name, .. } => self.section_label(
+                name,
+                theme.spacing().channel_heading_height.unwrap_or(HEADING),
+            ),
+            SideRow::VoiceToggle { open } => {
+                let ink = crate::theme::rgb(theme.text);
+                container(
+                    controls::action(
+                        theme,
+                        if *open {
+                            "Hide Voice Channels"
+                        } else {
+                            "Show All"
+                        },
+                        controls::Kind::Plain,
+                        Some(Message::Side(Event::Toggle(super::VOICE_SHOWN.into()))),
+                    )
+                    .small()
+                    .wide(32.0)
+                    .icon(self.cx.look.icon(Icon::Voice, 16, ink)),
+                )
+                .padding([6, 0])
+                .into()
+            }
             SideRow::Heading {
                 name,
                 fold,
@@ -175,7 +256,9 @@ impl<'a> super::View<'a> {
         };
         let (inner, gap) = match row {
             // A heading sits 2 px over its first row, whatever the gap.
-            SideRow::Heading { .. } => (inner, GAP),
+            SideRow::Heading { .. }
+            | SideRow::VoiceStart { .. }
+            | SideRow::VoiceCategory { .. } => (inner, GAP),
             // The connector takes up the space through the row's gap.
             SideRow::Room(room) if room.thread => (inner, 0.0),
             // The stem starts a pixel under its channel, rounded at its
@@ -391,6 +474,19 @@ impl<'a> super::View<'a> {
     /// A category's heading: 17 px above its name, the chevron after it
     /// turned while folded; a click folds it or opens it, and a Discord
     /// category's opens its menu on a right click.
+    /// A label over rows that don't fold, as "PINNED CHANNELS" is drawn.
+    fn section_label(self, words: &'a str, height: f32) -> Element<'a, Message> {
+        let theme = self.cx.look.theme;
+        container(elide(words).size(12.0).font(BOLD).color(theme.muted))
+            .padding(Padding {
+                left: 16.0,
+                ..Padding::ZERO
+            })
+            .height(height)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
     pub(super) fn heading(
         self,
         name: &'a str,
@@ -472,6 +568,18 @@ impl<'a> super::View<'a> {
                     .flatten()
             })
             .unwrap_or(stock_ink);
+        // A plugin's colour for the category's name (`ui.mark_row` `colour`
+        // on the category's id).
+        #[cfg(feature = "plugins")]
+        let ink =
+            crate::plugin_slots::row_colour(self.cx.state, fold).map_or(ink, crate::style::hex);
+        // A plugin's DM section heading in the section's colour
+        // (`section_colour`), as PinDMs' categories.
+        #[cfg(feature = "plugins")]
+        let ink = fold
+            .strip_prefix("plugin:")
+            .and_then(|section| crate::plugin_slots::section_colour(self.cx.state, section))
+            .map_or(ink, crate::style::hex);
         // While a drag is on, as a text channel's row.
         let ink = if self.s.arrange_dimmed(None, false) {
             faded(ink, crate::arrange::DIM)
@@ -684,7 +792,7 @@ impl<'a> super::View<'a> {
     /// screens' rows are `tall`, Discord's 38 px with its own greys.
     pub(super) fn link_row(
         self,
-        (id, icon, label): (&'static str, Icon, &'static str),
+        (id, icon, label): (&'static str, Icon, impl Into<std::borrow::Cow<'a, str>>),
         selected: bool,
         badge: &str,
         message: Message,
@@ -711,7 +819,7 @@ impl<'a> super::View<'a> {
         };
         let mut face = row![
             self.cx.look.glyph(icon, 20, icon_ink),
-            text(label)
+            text(label.into())
                 .size(theme.type_size("body", 15.0))
                 .font(theme.font("body", MEDIUM))
                 .color(ink)
@@ -782,8 +890,21 @@ impl<'a> super::View<'a> {
             .interaction(iced::mouse::Interaction::Pointer)
             .on_enter(Message::Side(Event::Point(id.clone(), true)))
             .on_exit(Message::Side(Event::Point(id, false)));
-        let area = match message {
-            Some(message) => area.on_press(message),
+        // Its press arms a drag beside the conversation while a plugin
+        // takes rows dragged there (`row_drags`).
+        let area = match (message, &menu) {
+            (Some(message), Some(room)) if self.cx.layout.row_drags => {
+                area.on_press(Message::RowDrag(crate::row_drag::Event::Press(
+                    room.clone(),
+                    Box::new(message),
+                )))
+            }
+            (Some(message), _) => area.on_press(message),
+            (None, _) => area,
+        };
+        // A middle click a plugin may take (`row_clicks`).
+        let area = match &menu {
+            Some(room) => area.on_middle_press(Message::Side(Event::Middle(room.clone()))),
             None => area,
         };
         match menu {
@@ -808,6 +929,13 @@ impl<'a> super::View<'a> {
         if room.people.is_empty() {
             return line;
         }
+        // Someone a plugin keeps out of the list isn't under the row.
+        #[cfg(feature = "plugins")]
+        let shown = |person: &&yapfast_core::chat::VoicePerson| {
+            !crate::plugin_slots::row_hidden(self.cx.state, &room.id, Some(&person.id))
+        };
+        #[cfg(not(feature = "plugins"))]
+        let shown = |_: &&yapfast_core::chat::VoicePerson| true;
         let mut people = column![].padding(Padding {
             left: 32.0,
             bottom: 4.0,
@@ -820,6 +948,7 @@ impl<'a> super::View<'a> {
         let mut listed: Vec<_> = room
             .people
             .iter()
+            .filter(shown)
             .map(|person| {
                 let live = call
                     .then(|| {
@@ -1032,7 +1161,19 @@ impl<'a> super::View<'a> {
         // Set after the bar: a filling child would widen the column.
         let name = name.width(if hug { Length::Shrink } else { Length::Fill });
         face = face.push(name);
-        if let Some(started) = room.started {
+        // What plugins mark the row with: badges after the name, as a
+        // member's, then their buttons under the pointer and the tooltip.
+        #[cfg(feature = "plugins")]
+        let marks = crate::plugin_slots::row_marks(self.cx, &room.id, None);
+        #[cfg(feature = "plugins")]
+        for badge in marks.badges {
+            face = face.push(badge);
+        }
+        // Discord's limit pill: who is in a capped channel against its
+        // limit, both zero-padded. A mention badge takes its place, and it
+        // takes the call's clock's.
+        let limit = room.voice_limit.filter(|_| room.badge.is_empty());
+        if let Some(started) = room.started.filter(|_| limit.is_none()) {
             let lasted = yapfast_core::clock::lasted(started, self.cx.minute);
             face = face.push(
                 text(lasted)
@@ -1041,7 +1182,9 @@ impl<'a> super::View<'a> {
                     .color(theme.muted),
             );
         }
-        if room.voice
+        if let Some(limit) = limit {
+            face = face.push(limit_pill(theme, room.people.len(), limit.get()));
+        } else if room.voice
             && let Some(meta) = list.map(|rows| &rows.meta)
             && !meta.voice.is_empty()
         {
@@ -1062,7 +1205,11 @@ impl<'a> super::View<'a> {
         }
         if !room.badge.is_empty() {
             let badge = list.map(|rows| rows.meta.badge).unwrap_or_default();
-            face = face.push(themed_count_pill(theme, &room.badge, badge));
+            face = face.push(yapfast_iced_kit::widgets::motion::pop(
+                themed_count_pill(theme, &room.badge, badge),
+                &room.badge,
+                !self.cx.layout.reduced_motion(),
+            ));
         } else if room.unread
             && list.and_then(|rows| rows.meta.unread)
                 == Some(yapfast_core::themes::lists::UnreadMark::Badge)
@@ -1134,6 +1281,12 @@ impl<'a> super::View<'a> {
                     .size(CHAT_BUTTON, 16),
             );
         }
+        #[cfg(feature = "plugins")]
+        if pointed || room.selected {
+            for button in marks.buttons {
+                face = face.push(button);
+            }
+        }
         let message = if room.voice {
             Message::Side(Event::Voice(room.id.clone()))
         } else {
@@ -1152,6 +1305,17 @@ impl<'a> super::View<'a> {
             return iced::widget::tooltip(
                 row,
                 self.voice_channel_card(&room.people),
+                iced::widget::tooltip::Position::Right,
+            )
+            .gap(VOICE_CARD_GAP)
+            .snap_within_viewport(true)
+            .into();
+        }
+        #[cfg(feature = "plugins")]
+        if let Some(tip) = marks.tip {
+            return iced::widget::tooltip(
+                row,
+                crate::controls::tip(theme, tip),
                 iced::widget::tooltip::Position::Right,
             )
             .gap(VOICE_CARD_GAP)
@@ -1220,6 +1384,12 @@ impl<'a> super::View<'a> {
             })
             .map(crate::themes::argb)
             .unwrap_or(stock);
+        // A plugin's colour for the name (`ui.mark_row` `colour`), unless the
+        // row is open, where the selection's ink reads.
+        let ink = match room.name_colour {
+            Some(colour) if !room.selected => crate::style::hex(colour),
+            _ => ink,
+        };
         let opacity = if room.muted && !room.selected && !pointed {
             0.5
         } else {
@@ -1386,8 +1556,18 @@ pub(crate) fn listed_row_face<'a>(
         .interaction(iced::mouse::Interaction::Pointer)
         .on_enter(Message::Side(Event::Point(id.clone(), true)))
         .on_exit(Message::Side(Event::Point(id, false)));
-    let area = match message {
-        Some(message) => area.on_press(message),
+    // A conversation's press also arms dragging it beside the conversation,
+    // while a plugin takes rows dragged there (`row_drags`).
+    let area = match (message, &menu) {
+        (Some(message), Some(room)) if cx.layout.row_drags => area.on_press(Message::RowDrag(
+            crate::row_drag::Event::Press(room.clone(), Box::new(message)),
+        )),
+        (Some(message), _) => area.on_press(message),
+        (None, _) => area,
+    };
+    // A middle click a plugin may take (`row_clicks`).
+    let area = match &menu {
+        Some(room) => area.on_middle_press(Message::Side(Event::Middle(room.clone()))),
         None => area,
     };
     match menu {

@@ -112,6 +112,67 @@ pub fn open_person_menu(
             row
         })
         .collect();
+    // The rows plugins add extend it below, so it stays mutable in a build
+    // with them and is only written here otherwise.
+    #[cfg_attr(
+        not(feature = "plugins"),
+        allow(unused_mut, reason = "a build without the plugin system adds no row")
+    )]
+    let mut rows = rows;
+    // The rows plugins add to a person's menu, after its own.
+    #[cfg(feature = "plugins")]
+    if !rows.is_empty()
+        && let Some(overrides) = app.plugin_ui.clone()
+    {
+        use yapfast_core::plugins::ui::{NetworkName, Subject, Target};
+        let granted = state
+            .selected
+            .as_deref()
+            .map(|place| crate::plugins_ui::granted(app, place))
+            .unwrap_or_default();
+        let member = state.person(user);
+        let subject = Subject {
+            network: match state.selected_room().map(|room| room.network) {
+                Some(yapfast_core::network::Network::Discord) => NetworkName::Discord,
+                _ => NetworkName::Matrix,
+            },
+            // The account by its Discord id, as the menu's person is named.
+            own: state.discord_user.as_deref() == Some(user)
+                || state.account.as_deref() == Some(user),
+            dm: state.selected_room().is_some_and(|room| room.direct),
+            has_attachment: false,
+            has_embeds: false,
+            voice: false,
+            is_bot: member.as_ref().is_some_and(|person| person.bot),
+            roles: member.as_ref().map_or(&[][..], |person| &person.roles[..]),
+            granted: &granted,
+        };
+        crate::plugins_ui::edit_rows(&overrides, Target::User, &subject, &mut rows);
+        rows.extend(crate::plugins_ui::rows(
+            &overrides,
+            Target::User,
+            &subject,
+            user,
+        ));
+        // A profile's own menu also has the rows plugins add to profiles.
+        if location == PROFILE_OVERFLOW {
+            rows.extend(crate::plugins_ui::rows(
+                &overrides,
+                Target::UserProfile,
+                &subject,
+                user,
+            ));
+        }
+    }
+    // The rows a running plugin draws for a person's menu.
+    #[cfg(feature = "plugins")]
+    if !rows.is_empty() {
+        rows.extend(crate::plugin_slots::menu_rows(
+            state,
+            yapfast_core::plugins::slots::Slot::MenuUser,
+            user,
+        ));
+    }
     if rows.is_empty() {
         return Task::none();
     }
@@ -244,6 +305,9 @@ pub fn choose_person(
         MenuChoice::TransferOwnership => {
             Some(Action::Ownership(OwnershipInput::Transfer(user.clone())))
         }
+        // Discord's client removes them at once, with nothing asked first.
+        MenuChoice::RemoveFromGroup => Some(Action::RemoveFromGroup(user.clone())),
+        MenuChoice::TransferGroupOwnership => Some(ask(PersonAsk::TransferGroupOwnership)),
         MenuChoice::RemoveTimeout => place.map(|place| Action::ChangeMember {
             place,
             user: user.clone(),
@@ -532,6 +596,14 @@ fn prompt(state: &AppState, dialog: &yapfast_core::application::PersonDialog) ->
             "Block",
             true,
         ),
+        // Make Group Owner's confirmation, in Discord's words.
+        PersonAsk::TransferGroupOwnership => (
+            "Transfer Group Ownership".to_owned(),
+            format!("Transfer ownership of this group to {name}?"),
+            "",
+            "Confirm",
+            true,
+        ),
         PersonAsk::ServerNickname if me => (
             "Change your nickname".to_owned(),
             "Everyone in this server sees it. Leave it empty to go by your name.".to_owned(),
@@ -646,6 +718,8 @@ pub(crate) fn danger(choice: MenuChoice) -> bool {
             | MenuChoice::LeaveServer
             | MenuChoice::LeaveGroup
             | MenuChoice::TransferOwnership
+            | MenuChoice::RemoveFromGroup
+            | MenuChoice::TransferGroupOwnership
             | MenuChoice::RemoveFavorite
     )
 }
@@ -681,6 +755,8 @@ pub(crate) fn acts(choice: MenuChoice) -> bool {
             | MenuChoice::Ban
             | MenuChoice::RemoveTimeout
             | MenuChoice::TransferOwnership
+            | MenuChoice::RemoveFromGroup
+            | MenuChoice::TransferGroupOwnership
             | MenuChoice::Mention
             | MenuChoice::CopyLink
             | MenuChoice::CopyId
@@ -770,6 +846,9 @@ pub(crate) fn discord_rank(choice: MenuChoice) -> u8 {
         MenuChoice::AddNote => 5,
         MenuChoice::AddNickname | MenuChoice::EditNickname => 6,
         MenuChoice::EditServerProfile => 7,
+        // A group DM owner's, above Apps as in Discord's group DM menu.
+        MenuChoice::RemoveFromGroup => 8,
+        MenuChoice::TransferGroupOwnership => 9,
         MenuChoice::Apps => 10,
         MenuChoice::InviteToServer => 11,
         MenuChoice::AddFriend

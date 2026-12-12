@@ -141,7 +141,7 @@ pub(super) fn request_rows(
 /// those this account sent, and spam folded away.
 pub fn requests_screen<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
     let state = ctx.state;
-    let rows = request_rows(state, ctx.layout.prefs.twelve_hour_clock);
+    let rows = request_rows(state, ctx.layout.prefs.twelve_hour());
     if rows.incoming.is_empty() && rows.sent.is_empty() && rows.spam.is_empty() {
         return ctx.look.empty_screen(
             Icon::Inbox,
@@ -179,13 +179,17 @@ pub fn requests_screen<'a>(ctx: crate::ctx::Ctx<'a>) -> Element<'a, Message> {
         };
         list = list.push(
             button(
-                row![
-                    text(format!("SPAM — {}", rows.spam.len()))
-                        .size(12)
-                        .font(BOLD),
-                    ctx.look.glyph(chevron, 14, muted),
-                ]
-                .spacing(4)
+                container(
+                    row![
+                        text(format!("SPAM — {}", rows.spam.len()))
+                            .size(12)
+                            .font(BOLD),
+                        ctx.look.glyph(chevron, 14, muted),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .height(Length::Fill)
                 .align_y(Alignment::Center),
             )
             .padding([0, 8])

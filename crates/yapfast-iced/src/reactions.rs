@@ -8,7 +8,10 @@ use iced::{
     Alignment, Element, Length, Padding, Task,
     widget::{Space, button, column, container, mouse_area, row, text},
 };
-use yapfast_core::application::{Action, AppState};
+use yapfast_core::{
+    application::{Action, AppState},
+    emoji::shortcode,
+};
 
 use crate::{
     app::Message,
@@ -16,7 +19,6 @@ use crate::{
     ctx::{Ctx, Cx, Focus, Request},
     dialog::dialog,
     fonts::{BOLD, MEDIUM},
-    message::emoji_shortcode,
     pictures::Icon,
     style::scrollbar,
     sync::Scroll,
@@ -171,19 +173,26 @@ impl<'a> View<'a> {
             let pointed = self.s.pointed.as_deref() == Some(person.id.as_str());
             let avatar = (!person.avatar.is_empty()).then_some(person.avatar.as_str());
             let mut words = column![
-                text(person.name.as_str())
-                    .size(16)
-                    .font(MEDIUM)
-                    .color(theme.text)
-                    .wrapping(text::Wrapping::None)
+                self.cx.cover_name(
+                    person.name.as_str(),
+                    Some(person.username.as_str()),
+                    text(person.name.as_str())
+                        .size(16)
+                        .font(MEDIUM)
+                        .color(theme.text)
+                        .wrapping(text::Wrapping::None)
+                )
             ]
             .width(Length::Fill);
             if !person.username.is_empty() {
                 words = words.push(
-                    text(person.username.as_str())
-                        .size(12)
-                        .color(theme.muted)
-                        .wrapping(text::Wrapping::None),
+                    self.cx.cover(
+                        crate::privacy::Detail::Usernames,
+                        text(person.username.as_str())
+                            .size(12)
+                            .color(theme.muted)
+                            .wrapping(text::Wrapping::None),
+                    ),
                 );
             }
             let mut line = row![self.cx.avatar(avatar, &person.name, 32.0, 16.0, 1.0), words]
@@ -337,18 +346,23 @@ impl<'a> View<'a> {
         message: Option<&yapfast_core::chat::ChatMessage>,
         key: &str,
     ) -> Element<'a, Message> {
-        let custom = message
-            .and_then(|message| message.emoji.iter().find(|emoji| emoji.text == key))
-            .and_then(|emoji| self.cx.picture(&emoji.picture, 20, 20, false));
-        if let Some(picture) = custom {
+        let custom =
+            message.and_then(|message| message.emoji.iter().find(|emoji| emoji.text == key));
+        if let Some(playing) = custom.and_then(|emoji| {
+            self.cx
+                .playing_emoji(&emoji.picture, 20, &self.cx.pictures.players)
+        }) {
+            return playing.into();
+        }
+        if let Some(picture) =
+            custom.and_then(|emoji| self.cx.picture(&emoji.picture, 20, 20, false))
+        {
             return Pic::square(picture, 20.0).into();
         }
-        match emojis::get(key)
-            .map(emojis::Emoji::as_str)
-            .and_then(|key| self.cx.emoji_picture(key, 20))
+        match yapfast_core::emoji::unicode_glyph(key).and_then(|key| self.cx.emoji_picture(key, 20))
         {
             Some(picture) => Pic::square(picture, 20.0).into(),
-            None => text(emoji_shortcode(key)).size(12).into(),
+            None => text(shortcode(key)).size(12).into(),
         }
     }
 }

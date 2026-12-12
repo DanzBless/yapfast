@@ -217,7 +217,12 @@ fn command_row<'a>(
     on: bool,
 ) -> Element<'a, Message> {
     let theme = ctx.look.theme;
-    let mut face = row![].spacing(10).align_y(Alignment::Center);
+    // The row's whole height, so its picture and words sit in its middle
+    // rather than at its top.
+    let mut face = row![]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .height(Length::Fill);
     if let Some(icon) = &choice.icon {
         face = face.push(ctx.avatar(Some(icon), &choice.name, 24.0, 12.0, 1.0));
     } else if commands {
@@ -262,17 +267,21 @@ fn command_row<'a>(
         );
     }
     let (active, hover) = (theme.active, theme.hover);
-    button(face)
-        .padding(Padding::ZERO.left(8).right(10))
-        .width(Length::Fill)
-        .height(ROW)
-        .on_press(Message::Write(Event::Suggestion(index)))
-        .style(lit_style(
-            on.then_some(active),
-            if on { active } else { hover },
-            6.0,
-        ))
-        .into()
+    button(
+        container(face)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .padding(Padding::ZERO.left(8).right(10))
+    .width(Length::Fill)
+    .height(ROW)
+    .on_press(Message::Write(Event::Suggestion(index)))
+    .style(lit_style(
+        on.then_some(active),
+        if on { active } else { hover },
+        6.0,
+    ))
+    .into()
 }
 
 /// The list's rows and heading, while it's open: the commands of the

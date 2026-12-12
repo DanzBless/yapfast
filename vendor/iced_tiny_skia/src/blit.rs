@@ -120,9 +120,8 @@ pub fn blit(
         }
         for index in 0..count {
             let at = index * 4;
-            let mut pixel = u32::from_le_bytes(
-                source_row[at..at + 4].try_into().expect("four bytes"),
-            );
+            let mut pixel =
+                u32::from_le_bytes(source_row[at..at + 4].try_into().expect("four bytes"));
             if pixel >> 24 == 0 {
                 continue;
             }
@@ -158,7 +157,7 @@ pub fn blit(
                 continue;
             }
             let below = u32::from_le_bytes(target[..4].try_into().expect("four bytes"));
-            let blended = pixel + times_255ths(below, 255 - alpha);
+            let blended = add_channels(pixel, times_255ths(below, 255 - alpha));
             target.copy_from_slice(&blended.to_le_bytes());
         }
     }
@@ -191,7 +190,11 @@ pub fn resized(
             .map(|at| {
                 let at = (start + at * step).clamp(0, last);
                 let index = (at >> 16) as usize;
-                let weight = if nearest { 0 } else { ((at >> 8) & 0xff) as u32 };
+                let weight = if nearest {
+                    0
+                } else {
+                    ((at >> 8) & 0xff) as u32
+                };
                 (index, (index + 1).min(from as usize - 1), weight)
             })
             .collect()
@@ -208,12 +211,68 @@ pub fn resized(
             let mixed = if down == 0 {
                 top
             } else {
-                lerp(top, lerp(pixel(below, left), pixel(below, right), across), down)
+                lerp(
+                    top,
+                    lerp(pixel(below, left), pixel(below, right), across),
+                    down,
+                )
             };
             pixels.extend_from_slice(&mixed.to_le_bytes());
         }
     }
     pixels
+}
+
+/// Blends horizontal RGB coverage into the BGRA frame. Transparent
+/// destinations use equal coverage in all channels for later compositing.
+#[allow(clippy::too_many_arguments)]
+pub fn subpixel(
+    mask: &[u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    clip: Rectangle,
+    color: [u8; 3],
+    opacity: u32,
+    pixels: &mut tiny_skia::PixmapMut<'_>,
+) {
+    let x0 = x.max(clip.x.round() as i32).max(0);
+    let y0 = y.max(clip.y.round() as i32).max(0);
+    let x1 = (x + width as i32)
+        .min((clip.x + clip.width).round() as i32)
+        .min(pixels.width() as i32);
+    let y1 = (y + height as i32)
+        .min((clip.y + clip.height).round() as i32)
+        .min(pixels.height() as i32);
+    if x0 >= x1 || y0 >= y1 || opacity == 0 {
+        return;
+    }
+
+    let stride = pixels.width() as usize * 4;
+    let pixels = pixels.data_mut();
+    let count = (x1 - x0) as usize * 4;
+    for row in y0..y1 {
+        let from = ((row - y) as usize * width as usize + (x0 - x) as usize) * 4;
+        let to = row as usize * stride + x0 as usize * 4;
+        let mask_row = &mask[from..from + count];
+        let target_row = &mut pixels[to..to + count];
+        for (coverage, target) in mask_row.chunks_exact(4).zip(target_row.chunks_exact_mut(4)) {
+            let [r, g, b] = [coverage[0], coverage[1], coverage[2]].map(u32::from);
+            let mut bgr = [b, g, r];
+            if target[3] != 255 {
+                bgr = [(r + g + b + 1) / 3; 3];
+                let alpha = bgr[0] * opacity >> 8;
+                target[3] = (alpha + (u32::from(target[3]) * (255 - alpha) + 127) / 255) as u8;
+            }
+            for channel in 0..3 {
+                let alpha = bgr[channel] * opacity >> 8;
+                let source = u32::from(color[channel]) * alpha;
+                let dest = u32::from(target[channel]) * (255 - alpha);
+                target[channel] = ((source + dest + 127) / 255) as u8;
+            }
+        }
+    }
 }
 
 /// Two premultiplied pixels mixed, `weight` / 256 of the way to `to`.
@@ -291,13 +350,25 @@ pub fn over(pixel: u32, below: u32) -> u32 {
     match pixel >> 24 {
         0 => below,
         255 => pixel,
-        alpha => pixel + times_255ths(below, 255 - alpha),
+        alpha => add_channels(pixel, times_255ths(below, 255 - alpha)),
     }
+}
+
+/// Each channel of `pixel` plus the same channel of `other`, held at 255.
+/// Premultiplied pixels never pass 255 laid over one another; one that
+/// isn't premultiplied (a colour above its alpha) would carry into the next
+/// channel, and in a debug build overflow the top one.
+fn add_channels(pixel: u32, other: u32) -> u32 {
+    let saturate = |sum: u32| (sum | (((sum & 0x0100_0100) >> 8) * 0xff)) & 0x00ff_00ff;
+    let even = saturate((pixel & 0x00ff_00ff) + (other & 0x00ff_00ff));
+    let odd = saturate(((pixel >> 8) & 0x00ff_00ff) + ((other >> 8) & 0x00ff_00ff));
+    even | odd << 8
 }
 
 /// Each channel of a pixel times `factor` / 255, rounded.
 fn times_255ths(pixel: u32, factor: u32) -> u32 {
-    let divide = |value: u32| ((value + 0x0080_0080 + ((value >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
+    let divide =
+        |value: u32| ((value + 0x0080_0080 + ((value >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff;
     let even = divide((pixel & 0x00ff_00ff) * factor);
     let odd = divide(((pixel >> 8) & 0x00ff_00ff) * factor);
     even | odd << 8
@@ -358,7 +429,10 @@ pub fn gradient(
         } else if t >= last.0 {
             last.1
         } else {
-            let next = stops.iter().position(|stop| stop.0 > t).unwrap_or(stops.len() - 1);
+            let next = stops
+                .iter()
+                .position(|stop| stop.0 > t)
+                .unwrap_or(stops.len() - 1);
             let (from, to) = (stops[next - 1], stops[next]);
             let f = (t - from.0) / (to.0 - from.0);
             std::array::from_fn(|channel| from.1[channel] + (to.1[channel] - from.1[channel]) * f)
@@ -503,7 +577,7 @@ pub fn gradient(
                 continue;
             }
             let below = u32::from_le_bytes(target[..4].try_into().expect("four bytes"));
-            let blended = pixel + times_255ths(below, 255 - alpha);
+            let blended = add_channels(pixel, times_255ths(below, 255 - alpha));
             target.copy_from_slice(&blended.to_le_bytes());
         }
     }
@@ -513,8 +587,35 @@ pub fn gradient(
 mod tests {
     use super::*;
 
+    #[test]
+    fn subpixel_blends_rgb_coverage_into_bgra_within_the_clip() {
+        let mut bytes = [255; 12];
+        bytes[8..].fill(0);
+        let mut target =
+            tiny_skia::PixmapMut::from_bytes(&mut bytes, 3, 1).expect("pixmap");
+        let clip = Rectangle::new(
+            crate::core::Point::new(1.0, 0.0),
+            crate::core::Size::new(2.0, 1.0),
+        );
+        subpixel(
+            &[255, 128, 0, 0].repeat(3),
+            3,
+            1,
+            0,
+            0,
+            clip,
+            [0; 3],
+            256,
+            &mut target,
+        );
+        assert_eq!(bytes, [255, 255, 255, 255, 255, 127, 0, 255, 0, 0, 0, 128]);
+    }
+
     fn pixels(values: &[u32]) -> Vec<u8> {
-        values.iter().flat_map(|value| value.to_le_bytes()).collect()
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
     }
 
     fn values(bytes: &[u8]) -> Vec<u32> {
@@ -522,6 +623,19 @@ mod tests {
             .chunks_exact(4)
             .map(|pixel| u32::from_le_bytes(pixel.try_into().expect("four bytes")))
             .collect()
+    }
+
+    /// Laying a pixel over another adds channel by channel: premultiplied
+    /// pixels come out as before, and one that isn't (a colour above its
+    /// alpha) is held at 255 rather than carrying into the next channel or
+    /// overflowing.
+    #[test]
+    fn a_pixel_over_another_stays_in_each_channel() {
+        // Half-transparent premultiplied grey over opaque white.
+        assert_eq!(over(0x8040_4040, 0xffff_ffff), 0xffbf_bfbf);
+        // Straight, not premultiplied: white at alpha 128 over white.
+        assert_eq!(over(0x80ff_ffff, 0xffff_ffff), 0xffff_ffff);
+        assert_eq!(add_channels(0xff01_ff00, 0x01ff_0100), 0xffff_ff00);
     }
 
     /// Patch 38: a picture larger than its clip is cut round at the clip's
@@ -693,6 +807,7 @@ mod tests {
         let at = |x: u32| values(&fast)[(17 * width + x) as usize];
         assert_ne!(at(47), ground);
         assert_eq!(at(48), ground);
+
     }
 
     #[test]
@@ -723,7 +838,8 @@ mod tests {
         let ground = 0xff10_2030_u32;
         let mut frame = vec![ground; 8 * 4];
         let mut pixels =
-            tiny_skia::PixmapMut::from_bytes(bytemuck::cast_slice_mut(&mut frame), 8, 4).expect("pixmap");
+            tiny_skia::PixmapMut::from_bytes(bytemuck::cast_slice_mut(&mut frame), 8, 4)
+                .expect("pixmap");
         let half = tiny_skia::Color::from_rgba(1.0, 0.0, 0.0, 0.5).expect("colour");
         // Past the frame's edge, it stops at it.
         fill((-2, 1, 3, 9), half, false, &mut pixels);

@@ -109,12 +109,6 @@ pub fn time_on(seconds: u64, twelve_hour: bool) -> String {
     time_in(&Local, seconds, twelve_hour, false)
 }
 
-/// The same with its seconds, such as `21:41:05` or `9:41:05 PM`, when
-/// `with_seconds`.
-pub fn time_with(seconds: u64, twelve_hour: bool, with_seconds: bool) -> String {
-    time_in(&Local, seconds, twelve_hour, with_seconds)
-}
-
 /// The calendar date of a Unix time, such as `3 October 2026`; empty when unknown.
 pub fn day(seconds: u64) -> String {
     if seconds == 0 {
@@ -153,6 +147,11 @@ where
     Tz::Offset: std::fmt::Display,
 {
     at(zone, seconds).format("%b %-d, %Y").to_string()
+}
+
+#[cfg(feature = "plugins")]
+pub fn time_with_seconds(seconds: u64) -> String {
+    time_in(&Local, seconds, false, true)
 }
 
 fn time_in<Tz: TimeZone>(zone: &Tz, seconds: u64, twelve_hour: bool, with_seconds: bool) -> String
@@ -255,6 +254,10 @@ where
 /// clock and `10/20/2026 9:41 PM` on a 12-hour one, as British and American
 /// English write it, unless a date format is chosen.
 pub fn sent(seconds: u64, now: u64, twelve_hour: bool, with_seconds: bool) -> String {
+    // A plugin's pattern for that day, when one gave one.
+    if let Some(sent) = crate::clock_format::sent(seconds, now) {
+        return sent;
+    }
     sent_in(
         &Local,
         seconds,
@@ -284,6 +287,34 @@ where
         -1 => format!("Yesterday at {time}"),
         1 => format!("Tomorrow at {time}"),
         _ => format!("{} {time}", then.format(dates.numeric())),
+    }
+}
+
+/// When a forwarded message's original was sent, as Discord's client words
+/// it under the forward: its time today, `Yesterday at …`, the weekday
+/// within the week before, and the date alone beyond, such as `04/10/2026`.
+pub fn forwarded(seconds: u64, now: u64, twelve_hour: bool) -> String {
+    forwarded_in(&Local, seconds, now, twelve_hour, format_for(twelve_hour))
+}
+
+fn forwarded_in<Tz: TimeZone>(
+    zone: &Tz,
+    seconds: u64,
+    now: u64,
+    twelve_hour: bool,
+    dates: DateFormat,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let then = at(zone, seconds);
+    let days = (then.date_naive() - at(zone, now).date_naive()).num_days();
+    let time = time_in(zone, seconds, twelve_hour, false);
+    match days {
+        0 => time,
+        -1 => format!("Yesterday at {time}"),
+        days if days > -7 => then.format("%A").to_string(),
+        _ => then.format(dates.numeric()).to_string(),
     }
 }
 
@@ -533,6 +564,33 @@ mod tests {
                 DateFormat::DayMonthYear
             ),
             "Yesterday at 23:30"
+        );
+    }
+
+    #[test]
+    fn forwarded_times_name_the_day_as_discords_client_does() {
+        // Tuesday 2026-10-06 23:30 UTC.
+        let now = 1_791_329_400;
+        let utc = FixedOffset::east_opt(0).unwrap();
+        let day = 86_400;
+        let at = |seconds, twelve_hour, dates| forwarded_in(&utc, seconds, now, twelve_hour, dates);
+        assert_eq!(at(now - 60, false, DateFormat::DayMonthYear), "23:29");
+        assert_eq!(
+            at(now - day, true, DateFormat::MonthDayYear),
+            "Yesterday at 11:30 PM"
+        );
+        assert_eq!(at(now - 2 * day, false, DateFormat::DayMonthYear), "Sunday");
+        assert_eq!(
+            at(now - 6 * day, false, DateFormat::DayMonthYear),
+            "Wednesday"
+        );
+        assert_eq!(
+            at(now - 7 * day, false, DateFormat::DayMonthYear),
+            "29/09/2026"
+        );
+        assert_eq!(
+            at(now - 7 * day, true, DateFormat::MonthDayYear),
+            "09/29/2026"
         );
     }
 

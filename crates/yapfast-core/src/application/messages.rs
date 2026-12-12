@@ -29,6 +29,21 @@ impl Application {
         if !allowed {
             return vec![];
         }
+        // A new custom emoji reaction must also be usable in this room (same
+        // server, or Nitro with Use External Emojis). Adding to one already
+        // on the message needs neither.
+        if there.is_none()
+            && Network::of(&room) == Network::Discord
+            && let Some((_, id)) = key.rsplit_once(':')
+            && id.bytes().all(|byte| byte.is_ascii_digit())
+            && !id.is_empty()
+            && !self
+                .emoji_by_id_in(Some(&room), &HashSet::from([id]))
+                .first()
+                .is_some_and(|emoji| emoji.usable)
+        {
+            return vec![];
+        }
         if adding {
             *self.reaction_uses.entry(key.clone()).or_default() += 1;
         }
@@ -186,6 +201,32 @@ impl Application {
         }
     }
 
+    pub(super) fn suppress_embeds(&mut self, item: String) -> Vec<Effect> {
+        let Some(room) = self.state.room_of(&item).cloned() else {
+            return vec![];
+        };
+        let allowed = self
+            .state
+            .message(&item)
+            .is_some_and(|message| message.can_suppress_embeds);
+        if !allowed {
+            return vec![];
+        }
+        if self.state.preview {
+            self.update_sample(&room, &item, |message| {
+                message.flags |= 1 << 2;
+                message.embeds.clear();
+                message
+                    .attachments
+                    .retain(|attachment| !attachment.from_embed);
+                message.can_suppress_embeds = false;
+            });
+            vec![]
+        } else {
+            vec![Effect::Backend(Command::SuppressEmbeds { room, item })]
+        }
+    }
+
     pub(super) fn start_forward(&mut self, item: String) -> Vec<Effect> {
         let Some(room) = self.state.room_of(&item).cloned() else {
             return vec![];
@@ -336,8 +377,15 @@ impl Application {
         })]
     }
 
+    #[cfg_attr(
+        not(feature = "plugins"),
+        allow(
+            clippy::needless_pass_by_ref_mut,
+            reason = "a plugin is told the video started"
+        )
+    )]
     pub(super) fn play_video(
-        &self,
+        &mut self,
         item: String,
         index: usize,
         (width, height): (u32, u32),
@@ -346,10 +394,19 @@ impl Application {
             .state
             .message(&item)
             .and_then(|message| message.attachments.get(index))
-            .is_some_and(|attachment| attachment.video);
+            .is_some_and(|attachment| attachment.video || attachment.audio);
         let Some(room) = self.state.room_of(&item).cloned().filter(|_| video) else {
             return vec![];
         };
+        #[cfg(feature = "plugins")]
+        {
+            let audio = self
+                .state
+                .message(&item)
+                .and_then(|message| message.attachments.get(index))
+                .is_some_and(|attachment| attachment.audio && !attachment.video);
+            self.plugins_media_open(if audio { "audio" } else { "video" }, &item, index);
+        }
         vec![Effect::Backend(Command::PlayVideo {
             room,
             item,
@@ -392,11 +449,26 @@ impl Application {
             position_ms: paused.unwrap_or(0),
             error: None,
         });
+        #[cfg_attr(
+            not(feature = "plugins"),
+            allow(unused_mut, reason = "only a plugin sets the speed")
+        )]
+        let mut tuning = self.state.voice_tuning;
+        // A plugin may play voice messages at a speed of its own.
+        #[cfg(feature = "plugins")]
+        {
+            if paused.is_none() {
+                self.plugins_media_open("voice", &item, 0);
+            }
+            if let Some(speed) = self.plugin_media().voice_speed {
+                tuning.speed = speed;
+            }
+        }
         vec![Effect::Backend(Command::PlayVoiceMessage {
             room,
             item,
             speakers: self.state.voice.speaker.clone(),
-            tuning: self.state.voice_tuning,
+            tuning,
         })]
     }
 
@@ -456,16 +528,33 @@ impl Application {
     }
 
     pub(super) fn view_image(&mut self, item: String, index: usize) -> Vec<Effect> {
-        if !self
-            .state
-            .message(&item)
-            .and_then(|message| message.attachments.get(index))
-            .is_some_and(|attachment| attachment.image)
+        let Some(message) = self.state.message(&item) else {
+            return vec![];
+        };
+        if !message
+            .attachments
+            .get(index)
+            .is_some_and(|file| file.image)
         {
             return vec![];
         }
+        let attachments = message
+            .attachments
+            .iter()
+            .map(|file| ViewedAttachment {
+                name: file.name.clone(),
+                size: file.size,
+                image: file.image,
+                url: attachment_address(file).map(str::to_owned),
+            })
+            .collect();
+        self.viewer_request = self.viewer_request.wrapping_add(1);
+        #[cfg(feature = "plugins")]
+        self.plugins_media_open("image", &item, index);
         self.state.viewer = Some(Viewer {
             item,
+            request: self.viewer_request,
+            attachments,
             index,
             pictures: HashMap::new(),
         });
@@ -532,6 +621,8 @@ impl Application {
             .filter(|_| Network::of(&forwarding.room) == Network::Discord);
         let silent = silent_note.is_some();
         let added = silent_note.unwrap_or(&note).trim();
+        self.forward_request = self.forward_request.wrapping_add(1);
+        let request = self.forward_request;
         let mut effects = vec![];
         for target in &forwarding.chosen {
             let slowed = self
@@ -544,6 +635,7 @@ impl Application {
                 self.forward_sample(&forwarding, target, note);
             } else {
                 effects.push(Effect::Backend(Command::Forward {
+                    request,
                     room: forwarding.room.clone(),
                     item: forwarding.item.clone(),
                     target: target.clone(),
@@ -561,6 +653,7 @@ impl Application {
             self.state.notice = Some("Message forwarded.".into());
         } else {
             self.forwards.push(ForwardSent {
+                request,
                 waiting: forwarding.chosen.clone(),
                 failed: vec![],
                 notes_unsent: vec![],
@@ -584,7 +677,7 @@ impl Application {
         else {
             return;
         };
-        let sample = |body: String, formatted, attachments, forwarded| {
+        let sample = |body: String, formatted, attachments, forwarded, forward_origin| {
             let item = uuid::Uuid::new_v4().to_string();
             Arc::new(ChatMessage {
                 id: item.clone(),
@@ -597,6 +690,7 @@ impl Application {
                 formatted,
                 attachments,
                 forwarded,
+                forward_origin,
                 ..sample_actions()
             })
         };
@@ -606,9 +700,14 @@ impl Application {
             message.formatted,
             message.attachments.clone(),
             true,
+            Some(crate::chat::ForwardOrigin {
+                room: forwarding.room.clone(),
+                item: forwarding.item.clone(),
+                timestamp: message.timestamp,
+            }),
         ));
         if let Some(note) = note {
-            messages.push(sample(note, true, vec![], false));
+            messages.push(sample(note, true, vec![], false, None));
         }
         if self.state.selected.as_deref() == Some(target) {
             self.state.messages = Arc::new(messages.clone());
@@ -617,11 +716,16 @@ impl Application {
 
     /// Notes a forward's result in one conversation. Once each of them has
     /// answered, the dialog opens again for those it failed in, with why.
-    pub(super) fn forwarded(&mut self, room: String, result: Result<(), ForwardFailure>) {
+    pub(super) fn forwarded(
+        &mut self,
+        request: u64,
+        room: String,
+        result: Result<(), ForwardFailure>,
+    ) {
         let Some(at) = self
             .forwards
             .iter()
-            .position(|sent| sent.waiting.contains(&room))
+            .position(|sent| sent.request == request && sent.waiting.contains(&room))
         else {
             return;
         };
@@ -731,6 +835,7 @@ impl Application {
         }
         viewer.pictures.insert(viewer.index, None);
         vec![Effect::Backend(Command::ViewImage {
+            request: viewer.request,
             room,
             item: viewer.item.clone(),
             index: viewer.index,
@@ -765,7 +870,12 @@ impl Application {
             effects = self.open(room.clone(), true);
         }
         if self.state.selected.as_ref() == Some(&room) {
+            self.pending_jump = None;
             effects.extend(self.jump(item, false));
+        } else {
+            // A room that isn't listed opens once it is.
+            self.pending_jump =
+                (self.pending_open.as_deref() == Some(room.as_str())).then_some((room, item));
         }
         effects
     }

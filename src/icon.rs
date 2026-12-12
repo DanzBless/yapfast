@@ -124,7 +124,7 @@ impl Artwork {
         match self {
             Self::Default => default_brand_image().map(|image| rgba(scale(&image, size))),
             Self::Theme(theme) => {
-                let svg = include_str!("../packaging/icon.svg")
+                let svg = include_str!("../assets/icons/app/icon.svg")
                     .replace("#ffbf47", &format!("#{:06x}", theme.accent.rgb_part()))
                     .replace("#1d1607", &format!("#{:06x}", theme.on_accent.rgb_part()));
                 rasterize(svg.as_bytes(), size)
@@ -142,7 +142,7 @@ impl Artwork {
             Self::Theme(theme) => theme.accent.rgb_part(),
             Self::Custom(image) => return tray_with_badge(image, size, unread),
         };
-        let mut svg = include_str!("../crates/yapfast-iced-kit/icons/logo.svg").replacen(
+        let mut svg = include_str!("../assets/icons/ui/logo.svg").replacen(
             r##"fill="#fff" mask"##,
             &format!("fill=\"#{accent:06x}\" mask"),
             1,

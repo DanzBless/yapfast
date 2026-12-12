@@ -528,14 +528,15 @@ impl Matrix {
                 typing_notice(client, &room, false);
                 // A Matrix message carries one file, so each goes on its own,
                 // then the text. Matrix has no spoiler for a file.
+                let send_text = files.is_empty() || !body.trim().is_empty();
                 let mut result = Ok(());
-                for file in &files {
-                    result = attach(session, open.as_ref(), &room, &file.path).await;
+                for file in files {
+                    result = attach(session, open.as_ref(), &room, &file.path, file.name).await;
                     if result.is_err() {
                         break;
                     }
                 }
-                if result.is_ok() && (files.is_empty() || !body.trim().is_empty()) {
+                if result.is_ok() && send_text {
                     let reply = reply.as_deref().map(|item| (item, !options.quiet_reply));
                     result = send(session, open.as_ref(), &room, &body, reply).await;
                 }
@@ -548,6 +549,7 @@ impl Matrix {
                 let _ = events.send(Event::EditResult { room, item, result });
             }
             Command::Forward {
+                request,
                 room,
                 item,
                 target,
@@ -556,6 +558,7 @@ impl Matrix {
             } => {
                 let result = forward(session, open.as_ref(), &room, &item, &target, note).await;
                 let _ = events.send(Event::Forwarded {
+                    request,
                     room: target,
                     result,
                 });
@@ -607,8 +610,8 @@ impl Matrix {
             | Command::SendPoll { .. }
             | Command::EndPoll { .. }
             | Command::Voters { .. } => {}
-            // Yapfast pins only Discord's messages.
-            Command::Pin { .. } => {}
+            // Yapfast pins and suppresses embeds only on Discord's messages.
+            Command::Pin { .. } | Command::SuppressEmbeds { .. } => {}
             // Matrix's attachments have no address, which copying asks for.
             Command::CopyAttachment { .. } => {}
             Command::Delete { room, item } => {
@@ -661,8 +664,13 @@ impl Matrix {
                 let result = save_attachment(client, open.as_ref(), &room, &item, &path).await;
                 let _ = events.send(Event::Saved { room, name, result });
             }
-            Command::ViewImage { room, item, index } => {
-                view_image(client, open, room, item, index, events).await;
+            Command::ViewImage {
+                request,
+                room,
+                item,
+                index,
+            } => {
+                view_image(client, open, request, room, item, index, events).await;
             }
             Command::SaveDraft { room, body } => {
                 if let Ok(id) = OwnedRoomId::try_from(room)
@@ -1201,7 +1209,9 @@ async fn room_index(client: &Client) -> RoomIndex {
             locked: false,
             join_locked: false,
             read_only: false,
+            can_attach: true,
             reacts: Reacts::Any,
+            voice_limit: None,
             slowmode: 0,
             slowed: false,
             timed_out_until: None,
@@ -1211,9 +1221,12 @@ async fn room_index(client: &Client) -> RoomIndex {
             person,
             people: vec![],
             ringing: vec![],
+            recipients: Vec::new(),
+            call_region: None,
             incoming: false,
             avatar: None,
             group_avatars: None,
+            named: false,
             upload_limit: MAX_ATTACHMENT_BYTES,
             presence: None,
             activity: None,
@@ -1564,6 +1577,7 @@ async fn attach(
     open: Option<&OpenRoom>,
     room: &str,
     path: &Path,
+    name: String,
 ) -> Result<(), &'static str> {
     let timeline = writable(session, open, room).await?;
     let metadata = tokio::fs::metadata(path)
@@ -1576,7 +1590,7 @@ async fn attach(
         return Err("Files must be 50 MB or smaller.");
     }
     let size = UInt::new(metadata.len());
-    let mime = mime_for(path);
+    let mime = mime_for(Path::new(&name));
     let info = if mime.type_() == mime::IMAGE {
         let file = path.to_owned();
         let dimensions = tokio::task::spawn_blocking(move || {
@@ -1602,9 +1616,21 @@ async fn attach(
     };
     // The send queue encrypts and uploads the file, survives restarts, and
     // shows a local echo until the server confirms it.
+    // The SDK derives the public name from a file source. A renamed
+    // attachment needs the SDK's explicit filename instead.
+    let source = if path.file_name() == Some(name.as_ref()) {
+        AttachmentSource::File(path.to_owned())
+    } else {
+        AttachmentSource::Data {
+            bytes: tokio::fs::read(path)
+                .await
+                .map_err(|_| "Yapfast could not read that file.")?,
+            filename: name,
+        }
+    };
     timeline
         .send_attachment(
-            AttachmentSource::File(path.to_owned()),
+            source,
             mime,
             AttachmentConfig {
                 info: Some(info),
@@ -1652,6 +1678,7 @@ fn image_source(item: &EventTimelineItem) -> Option<MediaSource> {
 async fn view_image(
     client: &Client,
     open: &mut Option<OpenRoom>,
+    request: u64,
     room: String,
     item: String,
     index: usize,
@@ -1669,6 +1696,7 @@ async fn view_image(
     };
     let (Some(open), Some(source)) = (open.as_mut(), source) else {
         let _ = events.send(Event::Image {
+            request,
             room,
             item,
             index,
@@ -1694,6 +1722,7 @@ async fn view_image(
                 ),
             };
         let _ = events.send(Event::Image {
+            request,
             room,
             item,
             index,
@@ -1794,12 +1823,15 @@ async fn notification_of(
     Some(Notification {
         room: room.room_id().to_string(),
         author,
+        author_id: event.sender().to_string(),
+        message: String::new(),
         body,
         avatar: None,
         mention: notification
             .actions
             .iter()
             .any(|action| action.is_highlight()),
+        ..Notification::default()
     })
 }
 
@@ -1957,10 +1989,12 @@ async fn publish_timeline(
                             dimensions,
                             preview_failed: matches!(cached, Some(None)),
                             placement: Placement::Message,
+                            from_embed: false,
                             gif: None,
                             url: None,
                             spoiler: false,
                             video: false,
+                            audio: false,
                             preview: cached.flatten(),
                             description: None,
                         }];
@@ -1979,10 +2013,12 @@ async fn publish_timeline(
                             preview: None,
                             preview_failed: false,
                             placement: Placement::Message,
+                            from_embed: false,
                             gif: None,
                             url: None,
                             spoiler: false,
                             video: false,
+                            audio: false,
                             description: None,
                         }];
                     }
@@ -2000,10 +2036,12 @@ async fn publish_timeline(
                             preview: None,
                             preview_failed: false,
                             placement: Placement::Message,
+                            from_embed: false,
                             gif: None,
                             url: None,
                             spoiler: false,
                             video: false,
+                            audio: false,
                             description: None,
                         }];
                     }
@@ -2021,10 +2059,12 @@ async fn publish_timeline(
                             preview: None,
                             preview_failed: false,
                             placement: Placement::Message,
+                            from_embed: false,
                             gif: None,
                             url: None,
                             spoiler: false,
                             video: false,
+                            audio: false,
                             description: None,
                         }];
                     }
@@ -2426,7 +2466,8 @@ mod tests {
                     &session,
                     Some(&plain_room),
                     plain.as_str(),
-                    Path::new("Cargo.toml")
+                    Path::new("Cargo.toml"),
+                    "Cargo.toml".into(),
                 )
                 .await
                 .is_err()
@@ -3229,6 +3270,7 @@ mod tests {
             // room, where both decrypt. The deleted message can't be forwarded.
             commands
                 .send(Command::Forward {
+                    request: 1,
                     room: room.clone(),
                     item: original.item.clone(),
                     target: other.to_string(),
@@ -3252,6 +3294,7 @@ mod tests {
             for item in [&reply, &sent.item] {
                 commands
                     .send(Command::Forward {
+                        request: 2,
                         room: room.clone(),
                         item: item.clone(),
                         target: other.to_string(),
@@ -3260,7 +3303,7 @@ mod tests {
                     })
                     .unwrap();
                 receive(&mut events, |event| match event {
-                    Event::Forwarded { room, result } if room == other.as_str() => {
+                    Event::Forwarded { room, result, .. } if room == other.as_str() => {
                         assert_eq!(result, Ok(()));
                         Some(())
                     }

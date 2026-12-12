@@ -9,18 +9,6 @@ use yapfast_discord::ready::permission;
 
 const SERVER: &str = "discord:10";
 
-/// `discord_server`, with Alice's Mods role holding `bits`.
-fn granting(bits: u64) -> Application {
-    let mut app = discord_server();
-    change_server(&mut app, |server| {
-        server.put_role(
-            &serde_json::json!({"id": "20", "name": "Mods", "position": 2,
-                                "permissions": bits.to_string()}),
-        );
-    });
-    app
-}
-
 fn person(id: &str) -> RoleMember {
     RoleMember {
         id: id.into(),
@@ -137,12 +125,17 @@ fn expression_pages_follow_the_servers_pages_for_expression_managers() {
         !app.settings_sections(SERVER)
             .contains(&SettingsSection::Emoji)
     );
-    let app = granting(permission::CREATE_GUILD_EXPRESSIONS);
+    let app = discord_server_granting(permission::CREATE_GUILD_EXPRESSIONS);
     assert_eq!(
         app.settings_sections(SERVER),
-        [SettingsSection::Emoji, SettingsSection::Stickers]
+        [
+            SettingsSection::Emoji,
+            SettingsSection::Stickers,
+            SettingsSection::Soundboard,
+        ]
     );
-    let app = granting(permission::MANAGE_GUILD | permission::MANAGE_GUILD_EXPRESSIONS);
+    let app =
+        discord_server_granting(permission::MANAGE_GUILD | permission::MANAGE_GUILD_EXPRESSIONS);
     let sections = app.settings_sections(SERVER);
     let at = |section| sections.iter().position(|&known| known == section).unwrap();
     assert!(at(SettingsSection::BoostPerks) < at(SettingsSection::Emoji));
@@ -183,7 +176,7 @@ fn emoji_slots_and_names_are_counted_as_discords_client_counts_them() {
 
 #[test]
 fn an_emoji_is_uploaded_from_a_file_and_named_after_it() {
-    let mut app = granting(permission::CREATE_GUILD_EXPRESSIONS);
+    let mut app = discord_server_granting(permission::CREATE_GUILD_EXPRESSIONS);
     open(
         &mut app,
         SettingsSection::Emoji,
@@ -246,7 +239,7 @@ fn an_emoji_is_uploaded_from_a_file_and_named_after_it() {
 
 #[test]
 fn emoji_without_slots_isnt_sent() {
-    let mut app = granting(permission::MANAGE_GUILD_EXPRESSIONS);
+    let mut app = discord_server_granting(permission::MANAGE_GUILD_EXPRESSIONS);
     let full = (0..50).map(|n| emoji(&n.to_string(), false, "2")).collect();
     open(
         &mut app,
@@ -278,7 +271,7 @@ fn emoji_without_slots_isnt_sent() {
 #[test]
 fn emoji_change_at_once_and_create_only_changes_its_own() {
     // Alice is "1": Create Expressions changes only what she uploaded.
-    let mut app = granting(permission::CREATE_GUILD_EXPRESSIONS);
+    let mut app = discord_server_granting(permission::CREATE_GUILD_EXPRESSIONS);
     open(
         &mut app,
         SettingsSection::Emoji,
@@ -337,7 +330,7 @@ fn emoji_change_at_once_and_create_only_changes_its_own() {
 
 #[test]
 fn emoji_changed_elsewhere_are_fetched_again() {
-    let mut app = granting(permission::MANAGE_GUILD_EXPRESSIONS);
+    let mut app = discord_server_granting(permission::MANAGE_GUILD_EXPRESSIONS);
     open(
         &mut app,
         SettingsSection::Emoji,
@@ -402,7 +395,7 @@ fn sticker_cards_fill_by_boost_level() {
 
 #[test]
 fn a_sticker_is_uploaded_and_edited_with_discords_form() {
-    let mut app = granting(permission::CREATE_GUILD_EXPRESSIONS);
+    let mut app = discord_server_granting(permission::CREATE_GUILD_EXPRESSIONS);
     open(
         &mut app,
         SettingsSection::Stickers,
@@ -493,7 +486,7 @@ fn a_sticker_is_uploaded_and_edited_with_discords_form() {
 
 #[test]
 fn stickers_changed_elsewhere_keep_who_uploaded_them() {
-    let mut app = granting(permission::MANAGE_GUILD_EXPRESSIONS);
+    let mut app = discord_server_granting(permission::MANAGE_GUILD_EXPRESSIONS);
     open(
         &mut app,
         SettingsSection::Stickers,
@@ -516,4 +509,209 @@ fn stickers_changed_elsewhere_keep_who_uploaded_them() {
     assert_eq!(page.stickers.len(), 2);
     assert_eq!(page.stickers[0].user_id.as_deref(), Some("2"));
     assert!(page.stickers[0].user.is_some() && page.stickers[1].user.is_none());
+}
+
+#[test]
+fn a_stickers_card_says_where_it_is_from_as_discords_does() {
+    use crate::{
+        chat::{Attachment, Placement, Sticker, StickerCollection},
+        emoji::card,
+    };
+    let mut app = discord_server();
+    // The server's stickers come with the snapshot, whether or not the
+    // picker was ever opened.
+    change_server(&mut app, |server| {
+        server.stickers = Arc::new(vec![yapfast_discord::stickers::Sticker {
+            id: "77".into(),
+            name: "shockedfast".into(),
+            format: 1,
+            unavailable: false,
+            ..Default::default()
+        }]);
+    });
+    app.state.stickers.packs = vec![StickerCollection {
+        id: "1".into(),
+        name: "Wumpus Beyond".into(),
+        cover: String::new(),
+        stickers: vec![Sticker {
+            id: "88".into(),
+            name: "wave".into(),
+            format: 1,
+            picture: String::new(),
+            usable: true,
+            ..Default::default()
+        }],
+    }];
+    let messages = ["77", "88", "99"]
+        .iter()
+        .map(|id| {
+            Arc::new(ChatMessage {
+                attachments: vec![Attachment {
+                    name: format!("sticker{id}"),
+                    size: None,
+                    image: true,
+                    dimensions: None,
+                    preview: None,
+                    preview_failed: false,
+                    placement: Placement::Sticker,
+                    from_embed: false,
+                    spoiler: false,
+                    video: false,
+                    audio: false,
+                    gif: None,
+                    url: Some(
+                        format!("https://media.discordapp.net/stickers/{id}.png?size=160").into(),
+                    ),
+                    description: None,
+                }],
+                ..message(&format!("d:{id}"), false)
+            })
+        })
+        .collect();
+    app.state.messages = Arc::new(messages);
+    let says = |app: &Application, id: &str| {
+        let card = card::sticker(app, &format!("d:{id}"), 0).unwrap();
+        (card.description, card.server.map(|server| server.name))
+    };
+    app.state.selected = Some("discord:10:11".into());
+    assert_eq!(
+        says(&app, "77"),
+        (card::HERE_STICKER_NO_NITRO.into(), Some("Test".into())),
+        "the server it's from, not a default sticker"
+    );
+    app.state.selected = Some("discord:55:56".into());
+    assert_eq!(
+        says(&app, "77"),
+        (card::SERVER_STICKER_NO_NITRO.into(), Some("Test".into()))
+    );
+    assert_eq!(
+        says(&app, "88"),
+        ("This is a Wumpus Beyond sticker.".into(), None)
+    );
+    assert_eq!(says(&app, "99"), (card::OTHER_STICKER.into(), None));
+}
+
+#[test]
+#[cfg(feature = "discord")]
+fn soundboard_settings_uploads_edits_and_deletes_respecting_permissions() {
+    use chat::{PickedSound, ServerSound, SoundAction, SoundForm};
+
+    let sound = |id: &str, name: &str, owner: &str| ServerSound {
+        id: id.into(),
+        form: SoundForm {
+            name: name.into(),
+            volume_pct: 80,
+            emoji_name: Some("🔔".into()),
+        },
+        emoji_id: None,
+        emoji_picture: None,
+        available: true,
+        user_id: Some(owner.into()),
+        user: None,
+    };
+
+    // Create Expressions lets Alice upload and edit/delete only her own sounds.
+    let mut app = discord_server_granting(permission::CREATE_GUILD_EXPRESSIONS);
+    open(
+        &mut app,
+        SettingsSection::Soundboard,
+        ServerSettingsPage::Soundboard {
+            sounds: vec![sound("10", "Mine", "1"), sound("11", "Theirs", "2")],
+            settings: settings(0, &[]),
+        },
+    );
+    assert!(app.state.server_settings.as_ref().unwrap().immediate());
+
+    // Cannot edit or delete someone else's sound without Manage Expressions.
+    let page = |app: &Application| match app.state.server_settings.as_ref().unwrap().page.as_ref() {
+        Some(SettingsPage::Soundboard(page)) => page.clone(),
+        _ => panic!("Soundboard is open"),
+    };
+    assert!(
+        app.dispatch(Action::Soundboard(SoundInput::Edit("11".into())))
+            .is_empty()
+    );
+    app.dispatch(Action::Soundboard(SoundInput::Delete("11".into())));
+    assert_eq!(page(&app).confirm, None, "not hers to delete");
+
+    // Can edit her own sound.
+    app.dispatch(Action::Soundboard(SoundInput::Edit("10".into())));
+    app.dispatch(Action::Soundboard(SoundInput::Name("Chime".into())));
+    app.dispatch(Action::Soundboard(SoundInput::Volume(65)));
+    let effects = app.dispatch(Action::Soundboard(SoundInput::Save));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::SoundboardAdmin {
+            server,
+            action,
+        }))] if server == SERVER
+            && matches!(
+                action.as_ref(),
+                SoundAction::Edit { id, form, .. }
+                    if id == "10" && form.name == "Chime" && form.volume_pct == 65
+            )
+    ));
+    app.apply(Event::SoundboardChanged {
+        server: SERVER.into(),
+        form: true,
+        result: Ok(()),
+        sounds: Some(vec![sound("10", "Chime", "1"), sound("11", "Theirs", "2")]),
+    });
+
+    // Uploading a new sound requires a validated audio file and 2-32 char name.
+    app.dispatch(Action::Soundboard(SoundInput::Upload));
+    let path = std::path::PathBuf::from("airhorn.mp3");
+    let effects = app.dispatch(Action::Soundboard(SoundInput::PickFile(path.clone())));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::ServerSoundFile { path: p }))]
+            if *p == path
+    ));
+    app.apply(Event::ServerSoundFile {
+        path,
+        result: Ok(PickedSound {
+            data_uri: "data:audio/mpeg;base64,SUQz".into(),
+            size: 3,
+        }),
+    });
+    let effects = app.dispatch(Action::Soundboard(SoundInput::Save));
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::SoundboardAdmin {
+            server,
+            action,
+        }))] if server == SERVER
+            && matches!(
+                action.as_ref(),
+                SoundAction::Upload { form, .. } if form.name == "airhorn" && form.volume_pct == 100
+            )
+    ));
+    app.apply(Event::SoundboardChanged {
+        server: SERVER.into(),
+        form: true,
+        result: Ok(()),
+        sounds: Some(vec![sound("10", "Chime", "1"), sound("11", "Theirs", "2")]),
+    });
+
+    // Deleting her own sound asks first, as Discord's client does; Cancel
+    // keeps it.
+    assert!(
+        app.dispatch(Action::Soundboard(SoundInput::Delete("10".into())))
+            .is_empty()
+    );
+    assert_eq!(page(&app).confirm.as_deref(), Some("10"));
+    app.dispatch(Action::Soundboard(SoundInput::Cancel));
+    assert_eq!(page(&app).confirm, None);
+    assert_eq!(page(&app).sounds.len(), 2);
+    // Delete in the question removes it at once and sends Delete.
+    app.dispatch(Action::Soundboard(SoundInput::Delete("10".into())));
+    let effects = app.dispatch(Action::Soundboard(SoundInput::ConfirmDelete));
+    assert_eq!(page(&app).sounds.len(), 1);
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Backend(Command::Discord(DiscordCommand::SoundboardAdmin {
+            server,
+            action,
+        }))] if server == SERVER && matches!(action.as_ref(), SoundAction::Delete(id) if id == "10")
+    ));
 }

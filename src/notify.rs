@@ -137,7 +137,15 @@ mod linux {
             {
                 hints.insert("image-data", image);
             }
-            let actions = ["default", "Open"];
+            // A plugin's buttons after Open, each `plugin:<id>`.
+            let mut actions: Vec<String> = vec!["default".into(), "Open".into()];
+            if let Some(from) = &alert.plugin {
+                for (id, label) in &from.buttons {
+                    actions.push(format!("plugin:{id}"));
+                    actions.push(label.clone());
+                }
+            }
+            let actions: Vec<&str> = actions.iter().map(String::as_str).collect();
             let request = (
                 "Yapfast",
                 0u32,
@@ -192,8 +200,11 @@ mod linux {
                         continue;
                     };
                     let room = shown().get(&id).cloned();
-                    if let (Some(room), "default") = (room, action.as_str()) {
-                        opened(room);
+                    match (room, action.strip_prefix("plugin:")) {
+                        // A plugin's button: its notification, and which.
+                        (Some(room), Some(button)) => opened(format!("{room}\u{1f}{button}")),
+                        (Some(room), None) if action == "default" => opened(room),
+                        _ => {}
                     }
                 }
                 Some("NotificationClosed") => {
@@ -239,7 +250,7 @@ const KEPT: usize = 20;
 /// The 256-pixel picture in Yapfast's icon file, which is stored as a PNG.
 #[cfg(any(windows, test))]
 fn icon_png() -> Option<&'static [u8]> {
-    const ICON: &[u8] = include_bytes!("../packaging/windows/yapfast.ico");
+    const ICON: &[u8] = include_bytes!("../assets/icons/app/yapfast.ico");
     let count = u16::from_le_bytes(ICON.get(4..6)?.try_into().ok()?);
     (0..usize::from(count)).find_map(|index| {
         let entry = ICON.get(6 + index * 16..)?.get(..16)?;

@@ -1,7 +1,7 @@
 //! The times the timeline shows, moved on as they turn: each minute while
 //! something shows one, each midnight for the messages' days.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use iced::Task;
 use yapfast_core::chat::ChatMessage;
@@ -57,6 +57,13 @@ impl Clock {
         }
         yapfast_core::clock::sent(message.timestamp, now, self.twelve_hour, self.seconds)
     }
+
+    /// When a forwarded message's original was sent; none when unknown.
+    pub fn forwarded(self, message: &ChatMessage, now: u64) -> Option<Arc<str>> {
+        let timestamp = message.forward_origin.as_ref()?.timestamp;
+        (timestamp != 0)
+            .then(|| yapfast_core::clock::forwarded(timestamp, now, self.twelve_hour).into())
+    }
 }
 
 /// Whether something on screen shows minutes.
@@ -98,9 +105,16 @@ pub fn minute_turned(app: &mut App) -> Task<Message> {
 /// today's read as yesterday's. The rows keep their text and heights.
 pub fn day_turned(app: &mut App) -> Task<Message> {
     app.timeline.clocks.day_armed = false;
+    retime(app);
+    arm_clocks(app)
+}
+
+/// Each message's time worked out again, as the day turning or a plugin's
+/// pattern (`ui.time_options`) changing has it.
+pub fn retime(app: &mut App) {
     let prefs = &app.layout.prefs;
     let clock = Clock {
-        twelve_hour: prefs.twelve_hour_clock,
+        twelve_hour: prefs.twelve_hour(),
         seconds: prefs.clock_seconds,
     };
     let now = yapfast_core::clock::now_ms() / 1000;
@@ -111,11 +125,12 @@ pub fn day_turned(app: &mut App) -> Task<Message> {
         .zip(app.timeline.messages.iter())
     {
         look.time = clock.sent(message, now).into();
+        look.forward_time = clock.forwarded(message, now);
     }
     if let Some(aside) = &mut app.aside {
         for (look, message) in aside.looks.iter_mut().zip(aside.messages.iter()) {
             look.time = clock.sent(message, now).into();
+            look.forward_time = clock.forwarded(message, now);
         }
     }
-    arm_clocks(app)
 }

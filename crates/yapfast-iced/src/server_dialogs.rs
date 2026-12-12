@@ -1,9 +1,10 @@
 //! The dialogs a Discord server's, category's or channel's menu opens: the
 //! invite link, Join a Server and a clicked invite's, and making, copying
 //! or deleting a channel or category, which asks before leaving a server or
-//! group too, and whether a channel dragged into a category takes its
-//! permissions. What each shows and does is the core's (`state.invite`,
-//! `state.join`, `state.channel_dialog`, `state.leave`, `state.move_sync`);
+//! group too, a group's Edit Group, and whether a channel dragged into a
+//! category takes its permissions. What each shows and does is the core's
+//! (`state.invite`, `state.join`, `state.channel_dialog`, `state.leave`,
+//! `state.group_edit`, `state.move_sync`);
 //! the dialogs keep only what's being chosen or typed in them
 //! ([`Dialogs`]), from when the core opens one to when it closes it. Each
 //! is drawn in `dialog::dialog`'s frame; Escape or a click outside closes
@@ -12,11 +13,11 @@
 use iced::{
     Alignment, Element, Length, Task,
     keyboard::key,
-    widget::{Id, button, container, operation, row, text},
+    widget::{Id, Space, button, column, container, operation, row, stack, text, tooltip},
 };
 use yapfast_core::{
     application::{Action, AppState, ChannelAsk, INVITE_AGES, INVITE_USES},
-    chat::{ChannelKind, ChannelSettings},
+    chat::{ChannelKind, ChannelSettings, ServerPrivacy},
 };
 
 use crate::{
@@ -25,6 +26,7 @@ use crate::{
     ctx::{Ctx, Cx, Focus, Request},
     dialog::buttons,
     form,
+    pictures::{Face, Icon},
     style::rounded,
 };
 
@@ -36,7 +38,14 @@ const NARROW: f32 = 440.0;
 const LINK: f32 = 44.0;
 /// The fields' ids.
 const JOIN_FIELD: &str = "join-invite";
+const CREATE_SERVER_FIELD: &str = "create-server-name";
 const CHANNEL_FIELD: &str = "channel-name";
+pub const GROUP_NAME_FIELD: &str = "group-edit-name";
+/// Edit Group's icon, as Discord's dialog draws it, and the pencil on it.
+const GROUP_ICON: f32 = 120.0;
+const GROUP_PENCIL: f32 = 32.0;
+/// The question before discarding Edit Group's changes.
+const DISCARD_WIDTH: f32 = 400.0;
 
 /// The choices for a new invite link, as Discord's dialog words them, in
 /// the order of `INVITE_AGES` and `INVITE_USES`.
@@ -57,6 +66,12 @@ pub struct Dialogs {
     channel: Option<ChannelDraft>,
     /// Whether the leave dialog showed at the last sync.
     leave_shown: bool,
+    /// Whether the server privacy dialog showed at the last sync.
+    privacy_shown: bool,
+    /// Whether Create a Server showed at the last sync.
+    create_shown: bool,
+    /// Whether Edit Group showed at the last sync.
+    group_shown: bool,
 }
 
 struct InviteChoice {
@@ -83,6 +98,14 @@ pub enum Event {
     Confirm,
     OpenCaptcha,
     CloseJoin,
+    /// Switch between Join a Server and Create a Server, edit fields, or submit.
+    SwitchToCreate,
+    SwitchToJoin,
+    CreateServerName(String),
+    PickServerIcon,
+    CreateServerIcon(Option<std::path::PathBuf>),
+    CreateServer,
+    CloseCreate,
     ChannelName(String),
     ChannelVoice(bool),
     SaveChannel,
@@ -90,9 +113,22 @@ pub enum Event {
     Leave,
     ToggleSilent,
     CloseLeave,
+    SetPrivacy(ServerPrivacy),
+    ClosePrivacy,
     /// The moved channel takes its category's permissions (true), keeps
     /// its own (false), or stays where it was (none).
     MoveSync(Option<bool>),
+    /// Edit Group, for a group DM by room id: its name, its icon picked
+    /// or removed, Save, and closing it, which asks first with changes
+    /// unsaved, then discards them or goes back to them.
+    EditGroup(String),
+    GroupName(String),
+    PickGroupIcon,
+    GroupIcon(Option<std::path::PathBuf>),
+    SaveGroup,
+    CloseGroup,
+    DiscardGroup,
+    KeepEditingGroup,
 }
 
 fn message(event: Event) -> Message {
@@ -103,19 +139,31 @@ fn message(event: Event) -> Message {
 pub fn is_open(state: &AppState) -> bool {
     state.invite.is_some()
         || state.join.is_some()
+        || state.create_server.is_some()
         || state.channel_dialog.is_some()
         || state.leave.is_some()
+        || state.server_privacy.is_some()
         || state.move_sync.is_some()
+        || state.group_edit.is_some()
 }
 
-/// The pictures the dialogs show: the server an invite is to.
+/// The pictures the dialogs show: the server an invite is to, and the
+/// icon of the group Edit Group is for.
 pub fn pictures(state: &AppState) -> Vec<String> {
+    let group = state.group_edit.as_ref().and_then(|edit| {
+        state
+            .rooms
+            .iter()
+            .find(|room| room.id == edit.room)
+            .and_then(|room| room.avatar.clone())
+    });
     state
         .join
         .as_ref()
         .and_then(|join| join.preview.as_ref())
         .and_then(|preview| preview.icon.clone())
         .into_iter()
+        .chain(group)
         .collect()
 }
 
@@ -170,6 +218,19 @@ impl Dialogs {
             focus = Some(NOBODY);
         }
         local.leave_shown = state.leave.is_some();
+        if state.server_privacy.is_some() && !local.privacy_shown {
+            focus = Some(NOBODY);
+        }
+        local.privacy_shown = state.server_privacy.is_some();
+        if state.create_server.is_some() && !local.create_shown {
+            focus = Some(CREATE_SERVER_FIELD);
+        }
+        local.create_shown = state.create_server.is_some();
+        // Its field takes the keys as it opens, as Discord's does.
+        if state.group_edit.is_some() && !local.group_shown {
+            focus = Some(GROUP_NAME_FIELD);
+        }
+        local.group_shown = state.group_edit.is_some();
         match focus {
             Some(id) => operation::focus(Id::new(id)),
             None => Task::none(),
@@ -208,8 +269,8 @@ impl Dialogs {
             }
             Event::CloseInvite => Action::CloseInvite,
             Event::JoinLink(link) => {
-                local.join = Some(link);
-                return Task::none();
+                local.join = Some(link.clone());
+                Action::EditInvite(link)
             }
             Event::Find => {
                 let busy = cx
@@ -226,9 +287,7 @@ impl Dialogs {
                 let Some(join) = cx.state().join.as_ref() else {
                     return Task::none();
                 };
-                if join.form.is_some() {
-                    Action::OpenJoinForm
-                } else if join.preview.is_some() {
+                if join.preview.is_some() {
                     Action::JoinServer
                 } else {
                     return self.update(Event::Find, cx);
@@ -236,6 +295,28 @@ impl Dialogs {
             }
             Event::OpenCaptcha => Action::OpenJoinCaptcha,
             Event::CloseJoin => Action::CloseJoin,
+            Event::SwitchToCreate => Action::OpenCreateServer,
+            Event::SwitchToJoin => Action::OpenJoinServer,
+            Event::CreateServerName(name) => Action::CreateServerName(name),
+            Event::PickServerIcon => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Upload Server Icon")
+                            .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp"][..])
+                            .pick_file()
+                            .await
+                            .map(|file| file.path().to_owned())
+                    },
+                    |path| match path {
+                        Some(path) => message(Event::CreateServerIcon(Some(path))),
+                        None => Message::Nothing,
+                    },
+                );
+            }
+            Event::CreateServerIcon(path) => Action::CreateServerIcon(path),
+            Event::CreateServer => Action::CreateServer,
+            Event::CloseCreate => Action::CloseCreateServer,
             Event::ChannelName(name) => {
                 if let Some(draft) = &mut local.channel {
                     draft.name = name;
@@ -276,7 +357,32 @@ impl Dialogs {
             Event::Leave => Action::Leave,
             Event::ToggleSilent => Action::ToggleSilentLeave,
             Event::CloseLeave => Action::CloseLeave,
+            Event::SetPrivacy(privacy) => Action::SetServerPrivacy(privacy),
+            Event::ClosePrivacy => Action::CloseServerPrivacy,
             Event::MoveSync(sync) => Action::AnswerMoveSync(sync),
+            Event::EditGroup(room) => Action::OpenGroupEdit(room),
+            Event::GroupName(name) => Action::GroupEditName(name),
+            Event::PickGroupIcon => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .set_title("Edit Group Icon")
+                            .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp"][..])
+                            .pick_file()
+                            .await
+                            .map(|file| file.path().to_owned())
+                    },
+                    |path| match path {
+                        Some(path) => message(Event::GroupIcon(Some(path))),
+                        None => Message::Nothing,
+                    },
+                );
+            }
+            Event::GroupIcon(icon) => Action::GroupEditIcon(icon),
+            Event::SaveGroup => Action::SaveGroupEdit,
+            Event::CloseGroup => Action::CloseGroupEdit,
+            Event::DiscardGroup => Action::DiscardGroupEdit,
+            Event::KeepEditingGroup => Action::KeepEditingGroup,
         };
         cx.dispatch(action);
         if !is_open(cx.state()) {
@@ -289,12 +395,22 @@ impl Dialogs {
     /// a channel dialog or a leave without a field.
     pub fn key(&mut self, named: Option<key::Named>, cx: &mut Cx<'_>) -> Task<Message> {
         let state = cx.state();
-        let (close, enter) = if state.move_sync.is_some() {
+        let (close, enter) = if let Some(edit) = &state.group_edit {
+            if edit.discarding {
+                (Event::KeepEditingGroup, None)
+            } else {
+                (Event::CloseGroup, Some(Event::SaveGroup))
+            }
+        } else if state.move_sync.is_some() {
             (Event::MoveSync(None), Some(Event::MoveSync(Some(true))))
+        } else if state.server_privacy.is_some() {
+            (Event::ClosePrivacy, None)
         } else if state.leave.is_some() {
             (Event::CloseLeave, Some(Event::Leave))
         } else if state.channel_dialog.is_some() {
             (Event::CloseChannel, Some(Event::SaveChannel))
+        } else if state.create_server.is_some() {
+            (Event::CloseCreate, None)
         } else if state.join.is_some() {
             (Event::CloseJoin, None)
         } else if state.invite.is_some() {
@@ -327,14 +443,23 @@ struct View<'a> {
 impl<'a> View<'a> {
     fn view(self) -> Option<Element<'a, Message>> {
         let state = self.cx.state;
+        if state.group_edit.is_some() {
+            return self.group_edit_view();
+        }
         if state.move_sync.is_some() {
             return self.move_sync_view();
+        }
+        if state.server_privacy.is_some() {
+            return self.privacy_view();
         }
         if state.leave.is_some() {
             return self.leave_view();
         }
         if state.channel_dialog.is_some() {
             return self.channel_dialog_view();
+        }
+        if state.create_server.is_some() {
+            return self.create_server_view();
         }
         if state.join.is_some() {
             return self.join_server_view();
@@ -355,10 +480,21 @@ impl<'a> View<'a> {
         };
         let link = invite.link.as_deref().unwrap_or_default();
         let copied = !link.is_empty() && choice.copied.as_deref() == Some(link);
-        let shown = if invite.making {
-            text("Making a link...").color(theme.muted)
+        // Streamer mode covers the link itself; Copy still copies it.
+        let shown: Element<'a, Message> = if invite.making {
+            text("Making a link...")
+                .color(theme.muted)
+                .size(15)
+                .wrapping(text::Wrapping::None)
+                .into()
         } else {
-            text(link).color(theme.text)
+            self.cx.cover(
+                crate::privacy::Detail::Invites,
+                text(link)
+                    .color(theme.text)
+                    .size(15)
+                    .wrapping(text::Wrapping::None),
+            )
         };
         let sunken = theme.sunken;
         let copy = action(
@@ -368,14 +504,9 @@ impl<'a> View<'a> {
             (!link.is_empty()).then(|| message(Event::Copy(link.to_owned()))),
         );
         let link_box = container(
-            row![
-                container(shown.size(15).wrapping(text::Wrapping::None))
-                    .width(Length::Fill)
-                    .clip(true),
-                copy
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            row![container(shown).width(Length::Fill).clip(true), copy]
+                .spacing(8)
+                .align_y(Alignment::Center),
         )
         .padding(iced::Padding {
             left: 12.0,
@@ -469,7 +600,9 @@ impl<'a> View<'a> {
                 form::heading(theme, "INVITE LINK"),
                 form::field(theme, JOIN_FIELD, "https://discord.gg/yapfast", typed)
                     .padding([8.0, 10.0])
-                    .on_input(|link| message(Event::JoinLink(link)))
+                    .on_input_maybe(
+                        (!join.joining).then_some(|link| message(Event::JoinLink(link))),
+                    )
                     .on_submit(message(Event::Find))
                     .into(),
             ]);
@@ -493,9 +626,7 @@ impl<'a> View<'a> {
                 ),
             );
         }
-        let status = if join.form.is_some() {
-            "You joined. This server asks new members to fill in a form before they can talk, which Yapfast can't show yet. Finish it in Discord's web app."
-        } else if join.captcha.is_some() {
+        let status = if join.captcha.is_some() {
             "Discord asks for a captcha first. Solve it in your browser."
         } else if join.joining {
             "Joining..."
@@ -512,9 +643,7 @@ impl<'a> View<'a> {
         if let Some(error) = &join.error {
             body.push(form::note_in(error.as_str(), theme.danger));
         }
-        let confirm = if join.form.is_some() {
-            "Open in browser"
-        } else if join.member {
+        let confirm = if join.member {
             "Open Server"
         } else if preview.is_some() {
             "Join in Browser"
@@ -526,7 +655,7 @@ impl<'a> View<'a> {
         let mut row_ = vec![
             action(
                 theme,
-                if join.form.is_some() || confirm.is_empty() {
+                if confirm.is_empty() {
                     "Close"
                 } else {
                     "Cancel"
@@ -543,6 +672,17 @@ impl<'a> View<'a> {
                     "Open the captcha again",
                     Kind::Plain,
                     Some(message(Event::OpenCaptcha)),
+                )
+                .into(),
+            );
+        }
+        if !join.from_link && self.cx.state.discord_online && !self.cx.state.preview {
+            row_.push(
+                action(
+                    theme,
+                    "Create a Server",
+                    Kind::Plain,
+                    (!busy).then(|| message(Event::SwitchToCreate)),
                 )
                 .into(),
             );
@@ -565,6 +705,259 @@ impl<'a> View<'a> {
             NARROW,
             message(Event::CloseJoin),
         ))
+    }
+
+    /// Create a Server, titled Customize Your Server as Discord's last step
+    /// is: optional circular icon preview with Upload/Remove, server name
+    /// field, and Create button.
+    fn create_server_view(self) -> Option<Element<'a, Message>> {
+        let dialog = self.cx.state.create_server.as_ref()?;
+        let theme = self.cx.look.theme;
+        let busy = dialog.creating || dialog.reading_icon;
+        let icon: Element<'a, Message> = match dialog
+            .icon
+            .as_ref()
+            .and_then(|picked| self.cx.fit(&picked.preview, 72, 72, true))
+        {
+            Some(handle) => crate::widgets::Pic::new(handle, iced::Size::new(72.0, 72.0))
+                .radius(36.0)
+                .into(),
+            None => container(
+                text(crate::pictures::initials(&dialog.name))
+                    .size(22)
+                    .font(crate::fonts::SEMIBOLD)
+                    .color(theme.text),
+            )
+            .width(72)
+            .height(72)
+            .center_x(72)
+            .center_y(72)
+            .style(move |_| rounded(theme.raised, 36))
+            .into(),
+        };
+        let mut icon_actions = row![action(
+            theme,
+            "Upload Icon",
+            Kind::Plain,
+            (!busy).then(|| message(Event::PickServerIcon)),
+        )]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if dialog.icon.is_some() {
+            icon_actions = icon_actions.push(action(
+                theme,
+                "Remove",
+                Kind::Danger,
+                (!busy).then(|| message(Event::CreateServerIcon(None))),
+            ));
+        }
+        let icon_row = row![icon, icon_actions]
+            .spacing(14)
+            .align_y(Alignment::Center);
+        let can_create = !busy && dialog.name.trim().chars().count() >= 2;
+        let name_field = form::field(theme, CREATE_SERVER_FIELD, "Server name", &dialog.name)
+            .padding([8.0, 10.0])
+            .on_input(|name| message(Event::CreateServerName(name)));
+        let name_field = if can_create {
+            name_field.on_submit(message(Event::CreateServer))
+        } else {
+            name_field
+        };
+        let mut body = vec![
+            self.cx.look.dialog_head(
+                "Customize Your Server".to_owned(),
+                message(Event::CloseCreate),
+            ),
+            form::note(
+                theme,
+                "Give your new server a personality with a name and an icon. You can always change it later.",
+            ),
+            icon_row.into(),
+            form::heading(theme, "SERVER NAME"),
+            name_field.into(),
+        ];
+        if dialog.reading_icon {
+            body.push(form::note(theme, "Reading picture..."));
+        } else if dialog.creating {
+            body.push(form::note(theme, "Creating server..."));
+        }
+        if let Some(error) = &dialog.error {
+            body.push(form::note_in(error.as_str(), theme.danger));
+        }
+        body.push(buttons([
+            action(
+                theme,
+                "Join a Server",
+                Kind::Ghost,
+                (!busy).then(|| message(Event::SwitchToJoin)),
+            )
+            .into(),
+            action(
+                theme,
+                "Cancel",
+                Kind::Ghost,
+                (!dialog.creating).then(|| message(Event::CloseCreate)),
+            )
+            .into(),
+            action(
+                theme,
+                if dialog.creating {
+                    "Creating..."
+                } else {
+                    "Create"
+                },
+                Kind::Primary,
+                can_create.then(|| message(Event::CreateServer)),
+            )
+            .into(),
+        ]));
+        Some(crate::theme_art::framed_dialog(
+            self.cx,
+            body,
+            NARROW,
+            message(Event::CloseCreate),
+        ))
+    }
+
+    /// Discord's Edit Group: the group's icon, which a click changes, with
+    /// Remove Icon under it while it has one, the name's field, empty with
+    /// the members' names suggested for a group without a name of its own,
+    /// then Cancel and Save, which waits for a change. Closing it with
+    /// changes unsaved asks first, over it, in Discord's words.
+    fn group_edit_view(self) -> Option<Element<'a, Message>> {
+        let edit = self.cx.state.group_edit.as_ref()?;
+        let theme = self.cx.look.theme;
+        let room = self.cx.state.rooms.iter().find(|room| room.id == edit.room);
+        let busy = edit.saving || edit.reading_icon;
+        let placeholder = || -> Element<'a, Message> {
+            container(self.cx.look.glyph(Icon::Users, 56, theme.muted))
+                .center(GROUP_ICON)
+                .style(move |_| rounded(theme.raised, GROUP_ICON / 2.0))
+                .into()
+        };
+        let picture: Element<'a, Message> = match &edit.icon {
+            Some(Some(picked)) => {
+                let side = GROUP_ICON as u32;
+                match self.cx.fit(&picked.preview, side, side, true) {
+                    Some(handle) => {
+                        crate::widgets::Pic::new(handle, iced::Size::new(GROUP_ICON, GROUP_ICON))
+                            .radius(GROUP_ICON / 2.0)
+                            .into()
+                    }
+                    None => placeholder(),
+                }
+            }
+            Some(None) => placeholder(),
+            None => match room.and_then(|room| room.avatar.as_deref().map(|url| (url, room))) {
+                Some((url, room)) => self.cx.face(Face::new(Some(url), &room.name, GROUP_ICON)),
+                None => placeholder(),
+            },
+        };
+        let pencil = container(self.cx.look.glyph(Icon::Pencil, 16, theme.secondary))
+            .center(GROUP_PENCIL)
+            .style(move |_| rounded(theme.hover, GROUP_PENCIL / 2.0));
+        let icon = stack![
+            Space::new().width(GROUP_ICON).height(GROUP_ICON),
+            picture,
+            controls::placed(pencil, GROUP_ICON - GROUP_PENCIL, 0.0),
+        ];
+        let icon = tooltip(
+            button(icon)
+                .padding(0)
+                .on_press_maybe((!busy).then(|| message(Event::PickGroupIcon)))
+                .style(|_, _| button::Style::default()),
+            controls::tip(theme, "Edit Group Icon"),
+            tooltip::Position::Bottom,
+        );
+        let shows_icon = match &edit.icon {
+            Some(icon) => icon.is_some(),
+            None => edit.has_icon,
+        };
+        let mut icon_section = column![icon].spacing(12).align_x(Alignment::Center);
+        if shows_icon {
+            icon_section = icon_section.push(action(
+                theme,
+                "Remove Icon",
+                Kind::Danger,
+                (!busy).then(|| message(Event::GroupIcon(None))),
+            ));
+        }
+        let changed = edit.changed();
+        let field = form::field(theme, GROUP_NAME_FIELD, &edit.placeholder, &edit.name)
+            .padding([8.0, 10.0])
+            .on_input(|name| message(Event::GroupName(name)));
+        let field = if changed && !busy {
+            field.on_submit(message(Event::SaveGroup))
+        } else {
+            field
+        };
+        let mut body = vec![
+            self.cx
+                .look
+                .dialog_head("Edit Group", message(Event::CloseGroup)),
+            container(icon_section).center_x(Length::Fill).into(),
+            field.into(),
+        ];
+        if edit.reading_icon {
+            body.push(form::note(theme, "Reading picture..."));
+        } else if edit.saving {
+            body.push(form::note(theme, "Saving..."));
+        }
+        if let Some(error) = &edit.error {
+            body.push(form::note_in(error.as_str(), theme.danger));
+        }
+        body.push(buttons([
+            action(
+                theme,
+                "Cancel",
+                Kind::Ghost,
+                (!edit.saving).then(|| message(Event::CloseGroup)),
+            )
+            .into(),
+            action(
+                theme,
+                "Save",
+                Kind::Primary,
+                (changed && !busy).then(|| message(Event::SaveGroup)),
+            )
+            .into(),
+        ]));
+        let dialog =
+            crate::theme_art::framed_dialog(self.cx, body, NARROW, message(Event::CloseGroup));
+        if !edit.discarding {
+            return Some(dialog);
+        }
+        let ask = crate::theme_art::framed_dialog(
+            self.cx,
+            [
+                self.cx
+                    .look
+                    .dialog_head("Discard unsaved changes?", message(Event::KeepEditingGroup)),
+                form::note(
+                    theme,
+                    "You have unsaved changes. Are you sure you want to discard them?",
+                ),
+                buttons([
+                    action(
+                        theme,
+                        "Keep Editing",
+                        Kind::Ghost,
+                        Some(message(Event::KeepEditingGroup)),
+                    )
+                    .into(),
+                    action(
+                        theme,
+                        "Discard",
+                        Kind::Danger,
+                        Some(message(Event::DiscardGroup)),
+                    )
+                    .into(),
+                ]),
+            ],
+            DISCARD_WIDTH,
+            message(Event::KeepEditingGroup),
+        );
+        Some(stack![dialog, ask].into())
     }
 
     /// Making, copying or deleting a channel or category: where it goes or
@@ -742,6 +1135,92 @@ impl<'a> View<'a> {
             body,
             WIDE,
             message(Event::CloseLeave),
+        ))
+    }
+
+    /// Per-server privacy settings: DMs, message requests, activity status,
+    /// and activity joining, in Discord's client's words. Message requests
+    /// show off and can't change while DMs are off, as there.
+    fn privacy_view(self) -> Option<Element<'a, Message>> {
+        let dialog = self.cx.state.server_privacy.as_ref()?;
+        let theme = self.cx.look.theme;
+        let privacy = dialog.privacy;
+        let ready = !dialog.saving;
+        let toggle = |label: &'static str,
+                      description: &'static str,
+                      on: bool,
+                      enabled: bool,
+                      next: ServerPrivacy| {
+            form::switch(
+                label,
+                on,
+                (ready && enabled).then(|| message(Event::SetPrivacy(next))),
+            )
+            .description(description)
+            .view(self.cx.look)
+        };
+        let mut body = vec![
+            self.cx
+                .look
+                .dialog_head("Privacy settings".to_owned(), message(Event::ClosePrivacy)),
+            form::note(theme, dialog.name.as_str()),
+            toggle(
+                "Direct Messages",
+                "Allow DMs from other members in this server",
+                privacy.direct_messages,
+                true,
+                ServerPrivacy {
+                    direct_messages: !privacy.direct_messages,
+                    ..privacy
+                },
+            ),
+            toggle(
+                "Message requests",
+                "Filter messages from server members you may not know.",
+                privacy.direct_messages && privacy.message_requests,
+                privacy.direct_messages,
+                ServerPrivacy {
+                    message_requests: !privacy.message_requests,
+                    ..privacy
+                },
+            ),
+            toggle(
+                "Share my activity",
+                "Share activity information from games and connected apps I use, \
+                 including when and how I engage.",
+                privacy.activity_status,
+                true,
+                ServerPrivacy {
+                    activity_status: !privacy.activity_status,
+                    ..privacy
+                },
+            ),
+            toggle(
+                "Activity joining",
+                "Allow users to join your activity in this server.",
+                privacy.activity_joining,
+                true,
+                ServerPrivacy {
+                    activity_joining: !privacy.activity_joining,
+                    ..privacy
+                },
+            ),
+        ];
+        if let Some(error) = &dialog.error {
+            body.push(form::note_in(error.as_str(), theme.danger));
+        }
+        body.push(buttons([action(
+            theme,
+            "Done",
+            Kind::Primary,
+            Some(message(Event::ClosePrivacy)),
+        )
+        .into()]));
+        Some(crate::theme_art::framed_dialog(
+            self.cx,
+            body,
+            WIDE,
+            message(Event::ClosePrivacy),
         ))
     }
 }

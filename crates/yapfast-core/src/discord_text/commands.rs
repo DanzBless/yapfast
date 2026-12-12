@@ -85,6 +85,10 @@ pub fn command(
         peek(room, discord, channels, events);
         return;
     }
+    if let Command::Discord(DiscordCommand::Unreads { room, after }) = command {
+        unreads(room, after, discord, channels, events);
+        return;
+    }
     let Some(command) = account::command(
         command,
         discord,
@@ -95,6 +99,13 @@ pub fn command(
         return;
     };
     let Some(command) = own_profile::command(command, discord, events) else {
+        return;
+    };
+    let Some(command) = super::connected_apps::command(command, discord, events) else {
+        return;
+    };
+    #[cfg(feature = "plugins")]
+    let Some(command) = super::plugin_asks::command(command, discord, events) else {
         return;
     };
     let Some(command) = gifs::command(command, discord, events) else {
@@ -145,6 +156,7 @@ pub fn command(
         | Command::RemoveReactor { room, .. }
         | Command::Delete { room, .. }
         | Command::Pin { room, .. }
+        | Command::SuppressEmbeds { room, .. }
         | Command::Retry { room, .. }
         | Command::Cancel { room, .. }
         | Command::SaveAttachment { room, .. }
@@ -156,13 +168,22 @@ pub fn command(
         | Command::Around { room, .. }
         | Command::Present(room) => room.clone(),
         Command::Forward {
+            request,
             room,
             item,
             target,
             note,
             silent,
         } => {
-            forward(discord, room, item, target, note, *silent, events);
+            forward(
+                discord,
+                *request,
+                (room, item),
+                target,
+                note,
+                *silent,
+                events,
+            );
             return;
         }
         _ => return,
@@ -324,6 +345,7 @@ pub fn command(
         } => channel.remove_reactor(discord, done, &item, &key, user),
         Command::Delete { item, .. } => channel.delete(discord, done, &item),
         Command::Pin { item, pinned, .. } => channel.pin(discord, done, &item, pinned),
+        Command::SuppressEmbeds { item, .. } => channel.suppress_embeds(discord, done, &item),
         Command::Retry { item, .. } => {
             channel.retry(discord, done, &item);
             publish(channel, discord, done, events);
@@ -342,7 +364,12 @@ pub fn command(
             item, index, path, ..
         } => channel.save(discord, done, &item, index, path),
         Command::CopyAttachment { item, index, .. } => channel.copy(discord, done, &item, index),
-        Command::ViewImage { item, index, .. } => channel.view_image(discord, done, item, index),
+        Command::ViewImage {
+            request,
+            item,
+            index,
+            ..
+        } => channel.view_image(discord, done, request, item, index),
         Command::Earlier(room) if !channel.earlier(discord, done) => {
             let _ = events.send(Event::HistoryLoaded {
                 room,
@@ -464,19 +491,17 @@ pub fn finished(
     let room = match &finished {
         Done::History { room, .. }
         | Done::Original { room, .. }
+        | Done::UploadProgress { room, .. }
         | Done::Sent { room, .. }
         | Done::Edited { room, .. }
         | Done::Deleted { room, .. }
         | Done::Pinned { room, .. }
+        | Done::EmbedsSuppressed { room, .. }
         | Done::Picture { room, .. }
         | Done::Image { room, .. }
         | Done::Saved { room, .. }
         | Done::Copied { room, .. }
         | Done::Failed { room, .. } => room.clone(),
-        Done::Typing { room } => {
-            channels.typing_changed(room, events);
-            return;
-        }
         // The application keeps a list that came; otherwise this says why there's none.
         Done::MembersLate { room } => {
             if channels.is_open(room) {
@@ -516,6 +541,7 @@ pub fn finished(
         }
         (
             Done::Image {
+                request,
                 item,
                 index,
                 picture,
@@ -524,6 +550,7 @@ pub fn finished(
             _,
         ) => {
             let _ = events.send(Event::Image {
+                request,
                 room,
                 item,
                 index,
@@ -585,6 +612,14 @@ pub fn finished(
             history_loaded = history.map(|history| (room, direction, history));
         }
         (_, None) => {}
+        (Done::UploadProgress { nonce, percent, .. }, Some(channel)) => {
+            if let Some(pending) = channel.pending.iter_mut().find(|pending| {
+                pending.nonce == nonce && !pending.failed && pending.upload_percent < percent
+            }) {
+                pending.upload_percent = percent;
+                changed = true;
+            }
+        }
         (Done::Sent { nonce, result, .. }, Some(channel)) => {
             if let Some(error) = channel.sent(&nonce, result) {
                 let _ = events.send(Event::RoomError {
@@ -623,6 +658,18 @@ pub fn finished(
                 });
             }
         },
+        (Done::EmbedsSuppressed { result, .. }, Some(channel)) => match result {
+            Ok(message) => {
+                channel.edited(message);
+                changed = true;
+            }
+            Err(error) => {
+                let _ = events.send(Event::RoomError {
+                    room,
+                    message: error,
+                });
+            }
+        },
         (Done::Original { id, result, .. }, Some(channel)) => {
             channel.original(&id, result);
             changed = true;
@@ -635,7 +682,7 @@ pub fn finished(
             let _ = events.send(Event::RoomError { room, message });
         }
         // Handled above.
-        (Done::Typing { .. } | Done::MembersLate { .. }, Some(_)) => {}
+        (Done::MembersLate { .. }, Some(_)) => {}
     }
     // A page is said to have come once it's published, so the timeline has
     // it, but a window before it: until then the timeline stays as it was.
@@ -669,6 +716,12 @@ pub fn live(
     done: &UnboundedSender<Done>,
     events: &UnboundedSender<Event>,
 ) {
+    // A plugin that subscribed hears of it here, where the gateway's own
+    // messages become this conversation's: one relaxed load while none did.
+    #[cfg(feature = "plugins")]
+    super::plugins_observed(&event, discord, channels, events);
+    // An app's answer to a command is its own event, and the interaction layer
+    // takes it before the rest of the gateway's do.
     let event = match event.map(|live| super::interactions::live(live, events)) {
         Ok(Some(live)) => Ok(live),
         Ok(None) => return,
@@ -749,6 +802,10 @@ pub fn live(
         let _ = events.send(Event::DiscordEmojis(account::emojis(emojis.clone())));
         return;
     }
+    if let Ok(Live::Captcha(page)) = &event {
+        let _ = events.send(Event::Captcha(page.clone()));
+        return;
+    }
     if let Ok(Live::Notify { guild, message }) = &event {
         let _ = events.send(Event::Notify(notification(
             discord,
@@ -772,17 +829,7 @@ pub fn live(
             guild.as_deref().unwrap_or(yapfast_discord::ready::PRIVATE),
             channel,
         );
-        channels
-            .typing
-            .entry(room.clone())
-            .or_default()
-            .insert(user.clone(), (name.clone(), Instant::now() + TYPING));
-        channels.typing_changed(&room, events);
-        let done = done.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(TYPING).await;
-            let _ = done.send(Done::Typing { room });
-        });
+        channels.started_typing(&room, user, name, Instant::now() + TYPING, events);
         return;
     }
     // A message ends its author's typing.
@@ -829,11 +876,25 @@ pub fn live(
         Ok(Live::Members {
             channel: id,
             members,
+            rows,
         }) => {
             if id == channel.channel || id == channel.members_of {
-                let _ = events.send(Event::Members {
-                    room: channel.room.clone(),
-                    members: Ok(members.into_iter().map(chat_member).collect()),
+                let room = channel.room.clone();
+                let members = members.into_iter().map(chat_member).collect();
+                let _ = events.send(match rows {
+                    Some(rows) => Event::MemberRows {
+                        room,
+                        members,
+                        rows: crate::chat::MemberRows {
+                            total: rows.total,
+                            headings: rows.headings,
+                            members: rows.members,
+                        },
+                    },
+                    None => Event::Members {
+                        room,
+                        members: Ok(members),
+                    },
                 });
             }
             // The list taught Names its members' roles and nicknames, which
@@ -905,8 +966,8 @@ fn send_poll(
 
 fn forward(
     discord: Result<&Discord, &str>,
-    room: &str,
-    item: &str,
+    request: u64,
+    (room, item): (&str, &str),
     target: &str,
     note: &Option<String>,
     silent: bool,
@@ -914,6 +975,7 @@ fn forward(
 ) {
     let fail = |why: String| {
         let _ = events.send(Event::Forwarded {
+            request,
             room: target.to_owned(),
             result: Err(ForwardFailure::Forward(why)),
         });
@@ -969,7 +1031,11 @@ fn forward(
                     ForwardFailure::Note(error.to_string())
                 });
         }
-        let _ = events.send(Event::Forwarded { room, result });
+        let _ = events.send(Event::Forwarded {
+            request,
+            room,
+            result,
+        });
     });
 }
 
@@ -1014,6 +1080,58 @@ fn peek(
             }
         };
         let _ = events.send(Event::Peeked { room, result });
+    });
+}
+
+/// Shows a room's unread messages in the inbox, without opening it or
+/// reading it: the oldest [`crate::chat::INBOX_UNREADS`] after the last
+/// item read there, asked of Discord, keeping nothing. Their pictures show
+/// as a peek's do.
+fn unreads(
+    room: String,
+    after: Option<String>,
+    discord: Result<&Discord, &str>,
+    channels: &Channels,
+    events: &UnboundedSender<Event>,
+) {
+    let place =
+        discord::parse_room(&room).map(|(guild, channel)| (guild.to_owned(), channel.to_owned()));
+    let (Ok(discord), Some((guild, channel))) = (discord, place) else {
+        let _ = events.send(Event::Unreads {
+            room,
+            result: Err(discord.err().unwrap_or(NOT_DISCORD).into()),
+        });
+        return;
+    };
+    let after = after
+        .as_deref()
+        .and_then(discord::item_order)
+        .map(|id| id.to_string());
+    let previews = channels.previews.clone();
+    let (discord, events) = (discord.clone(), events.clone());
+    tokio::spawn(async move {
+        let result = match discord
+            .unreads(
+                &guild,
+                &channel,
+                after.as_deref(),
+                crate::chat::INBOX_UNREADS,
+            )
+            .await
+        {
+            Ok((messages, more)) => Ok(crate::chat::UnreadPage {
+                messages: peeked(&discord, &room, &messages, &previews),
+                more,
+            }),
+            Err(error) => {
+                tracing::debug!(
+                    error = format!("{error:#}"),
+                    "could not load a room's unreads"
+                );
+                Err(error.to_string())
+            }
+        };
+        let _ = events.send(Event::Unreads { room, result });
     });
 }
 

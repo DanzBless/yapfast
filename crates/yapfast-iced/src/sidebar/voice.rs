@@ -18,6 +18,14 @@ use crate::{
 
 use super::{Event, PERSON, VOICE_CARD_PEOPLE, VOICE_CARD_WIDTH};
 
+/// A person's name size in voice.
+const NAME_SIZE: f32 = 15.0;
+/// What stays of the name when what follows it takes the row, in its size:
+/// a letter or two and the ellipsis, as in the member list.
+const NAME_KEPT: f32 = 3.0;
+/// The room between the name and its tag and badges.
+const NAME_GAP: f32 = 4.0;
+
 impl<'a> super::View<'a> {
     /// Who is in a busy voice channel, beside its row: a line summing them
     /// up, then each person with their camera and LIVE, the first eight
@@ -95,14 +103,15 @@ impl<'a> super::View<'a> {
     /// right click opens their voice menu.
     pub(super) fn voice_person(
         self,
-        room: &str,
+        room: &'a str,
         person: &'a VoicePerson,
         live: Option<&yapfast_core::voice::Participant>,
     ) -> Element<'a, Message> {
         let theme = self.cx.look.theme;
         let id = format!("person:{room}:{}", person.id);
         let pointed = self.cx.pointed.side.as_deref() == Some(id.as_str());
-        let opacity = if person.elsewhere && !pointed {
+        let marks = Marks::of(person, live);
+        let opacity = if marks.elsewhere && !pointed {
             0.5
         } else {
             1.0
@@ -119,36 +128,41 @@ impl<'a> super::View<'a> {
             .cx
             .avatar(person.avatar.as_deref(), &person.name, 22.0, 11.0, opacity);
         // The ring of someone speaking, round the avatar, outside it.
-        let avatar: Element<'a, Message> =
-            if speaking {
-                let ring = theme.live;
-                iced::widget::stack![
-                    avatar,
-                    iced::widget::pin(container(Space::new()).width(28).height(28).style(
-                        move |_| iced::widget::container::Style {
-                            border: iced::Border {
-                                color: ring,
-                                width: 2.0,
-                                radius: 14.0.into(),
-                            },
-                            ..Default::default()
-                        }
-                    ))
-                    .x(-3.0)
-                    .y(-3.0),
-                ]
-                .into()
-            } else {
-                avatar
-            };
-        // The name takes the room, its marks at the row's end: in its
-        // display name style's font alone, in the row's own colour, as
-        // names in a server show, then the server tag's chip.
-        let mut name = row![person_name(self.cx, person, speaking, faded(ink, opacity))]
-            .spacing(4)
-            .align_y(Alignment::Center);
+        let avatar: Element<'a, Message> = if speaking {
+            let ring = theme.live;
+            iced::widget::stack![
+                avatar,
+                crate::widgets::Overhang::new(
+                    container(Space::new())
+                        .width(28)
+                        .height(28)
+                        .style(move |_| {
+                            iced::widget::container::Style {
+                                border: iced::Border {
+                                    color: ring,
+                                    width: 2.0,
+                                    radius: 14.0.into(),
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                    -3.0,
+                    -3.0,
+                ),
+            ]
+            .into()
+        } else {
+            avatar
+        };
+        // The name takes the room and gives way first, cut with "…" but
+        // keeping its start; what follows it (the server tag's chip, a
+        // plugin's badges) follows it and is cut at the line's end, so the
+        // row's own marks after it keep their room. In its display name
+        // style's font alone, in the row's own colour, as names in a server
+        // show.
+        let mut after = row![].spacing(NAME_GAP).align_y(Alignment::Center);
         if let Some(tag) = self.cx.state.cosmetics.tag(person.tag.as_ref()) {
-            name = name.push(self.cx.tag_chip(
+            after = after.push(self.cx.tag_chip(
                 &tag.text,
                 tag.badge.as_deref(),
                 crate::looks::Chip {
@@ -163,14 +177,35 @@ impl<'a> super::View<'a> {
                 opacity,
             ));
         }
+        // What plugins mark the person with: badges after the name, their
+        // buttons under the pointer, and the tooltip.
+        #[cfg(feature = "plugins")]
+        let plugged = crate::plugin_slots::row_marks(self.cx, room, Some(&person.id));
+        #[cfg(feature = "plugins")]
+        for badge in plugged.badges {
+            after = after.push(badge);
+        }
+        let name = crate::widgets::name_line(
+            person_name(self.cx, person, speaking, faded(ink, opacity)),
+            after,
+        )
+        .spacing(NAME_GAP)
+        .keep(NAME_SIZE * NAME_KEPT)
+        .whole();
         let mut face = row![avatar, container(name).width(Length::Fill)]
             .spacing(8)
             .align_y(Alignment::Center);
-        if !person.elsewhere {
-            if person.video {
+        #[cfg(feature = "plugins")]
+        if pointed {
+            for button in plugged.buttons {
+                face = face.push(button);
+            }
+        }
+        if !marks.elsewhere {
+            if marks.video {
                 face = face.push(self.cx.look.glyph(Icon::Video, 16, theme.muted));
             }
-            if person.streaming {
+            if marks.streaming {
                 let activity_themed = self
                     .cx
                     .themes
@@ -185,7 +220,7 @@ impl<'a> super::View<'a> {
                 });
                 face = face.push(controls::live_pill_in(theme, activity_themed, watch));
             }
-            if person.speaking_blocked {
+            if marks.speaking_blocked {
                 face = face.push(
                     tooltip(
                         self.cx.look.glyph(Icon::MicOff, 16, theme.danger),
@@ -194,16 +229,16 @@ impl<'a> super::View<'a> {
                     )
                     .gap(4),
                 );
-            } else if person.muted || person.deafened {
-                let ink = if person.server_muted {
+            } else if marks.muted || marks.deafened {
+                let ink = if marks.server_muted {
                     theme.danger
                 } else {
                     theme.muted
                 };
                 face = face.push(self.cx.look.glyph(Icon::MicOff, 16, ink));
             }
-            if person.deafened {
-                let ink = if person.server_deafened {
+            if marks.deafened {
+                let ink = if marks.server_deafened {
                     theme.danger
                 } else {
                     theme.muted
@@ -250,8 +285,28 @@ impl<'a> super::View<'a> {
             .drag(move |_| {
                 Message::Arrange(crate::arrange::Event::Take(room.clone(), user.clone()))
             });
-        if !person.elsewhere {
-            return drags.into();
+        #[cfg(feature = "plugins")]
+        if let Some(tip) = plugged.tip.filter(|_| !marks.elsewhere) {
+            return tooltip(drags, controls::tip(theme, tip), tooltip::Position::Right)
+                .gap(4)
+                .into();
+        }
+        if !marks.elsewhere {
+            // How long they've been in the channel, from when Yapfast saw
+            // them join; made only under the pointer, so no clock ticks
+            // for it.
+            let since = person.joined.filter(|_| pointed);
+            return match since {
+                Some(joined) => {
+                    let now = yapfast_core::clock::now_ms() / 1000;
+                    let words =
+                        format!("In voice for {}", yapfast_core::clock::lasted(joined, now));
+                    tooltip(drags, controls::tip(theme, words), tooltip::Position::Top)
+                        .gap(4)
+                        .into()
+                }
+                None => drags.into(),
+            };
         }
         // This account, in the call from another client.
         tooltip(
@@ -261,6 +316,54 @@ impl<'a> super::View<'a> {
         )
         .gap(4)
         .into()
+    }
+}
+
+/// What a person's row in a voice channel marks them with. This account's
+/// own row, in the call it is in, takes its marks from the call itself: its
+/// mute, deafening, camera and stream are known here before Discord's
+/// listing says so, if it does, and it is in the call on this client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Marks {
+    pub video: bool,
+    pub streaming: bool,
+    pub muted: bool,
+    pub deafened: bool,
+    pub server_muted: bool,
+    pub server_deafened: bool,
+    pub speaking_blocked: bool,
+    pub elsewhere: bool,
+}
+
+impl Marks {
+    pub(crate) fn of(
+        person: &VoicePerson,
+        live: Option<&yapfast_core::voice::Participant>,
+    ) -> Self {
+        let listed = Self {
+            video: person.video,
+            streaming: person.streaming,
+            muted: person.muted,
+            deafened: person.deafened,
+            server_muted: person.server_muted,
+            server_deafened: person.server_deafened,
+            speaking_blocked: person.speaking_blocked,
+            elsewhere: person.elsewhere,
+        };
+        match live.filter(|live| live.local) {
+            Some(own) => Self {
+                video: listed.video || own.video.is_some(),
+                streaming: listed.streaming || own.streaming,
+                // Its own choice, which Discord's listing may not have caught up with.
+                muted: own.muted,
+                deafened: own.deafened,
+                server_muted: listed.server_muted || own.server_muted,
+                server_deafened: listed.server_deafened || own.server_deafened,
+                speaking_blocked: listed.speaking_blocked || own.speaking_blocked,
+                elsewhere: false,
+            },
+            None => listed,
+        }
     }
 }
 
@@ -286,7 +389,7 @@ pub(crate) fn person_name<'a>(
         None => MEDIUM,
     };
     elide(crate::fonts::shown_name(&person.name, own))
-        .size(15)
+        .size(NAME_SIZE)
         .font(font)
         .color(ink)
         .into()

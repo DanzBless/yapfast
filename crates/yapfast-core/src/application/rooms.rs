@@ -35,6 +35,9 @@ pub enum MenuChoice {
     CloseDm,
     /// Leave a Discord group DM, asking first.
     LeaveGroup,
+    /// Rename a Discord group DM or change its icon, in Discord's Edit
+    /// Group dialog.
+    EditGroup,
     /// Send someone an invite to one of this account's Discord servers, in
     /// a submenu of them; see `places.rs`.
     InviteToServer,
@@ -66,6 +69,11 @@ pub enum MenuChoice {
     Ban,
     /// Give the server to them, from Members in its settings.
     TransferOwnership,
+    /// Take a member out of the open Discord group DM this account owns.
+    RemoveFromGroup,
+    /// Make another member of the open Discord group DM this account owns
+    /// its owner, Discord's Make Group Owner.
+    TransferGroupOwnership,
     // A member's in a voice channel, as its menu there offers them.
     /// Mute someone for this account alone, as a box to tick.
     LocalMute,
@@ -96,6 +104,9 @@ pub enum MenuChoice {
     UnmuteServer,
     /// A Discord server's notification level and its switches, in a submenu.
     ServerNotifications,
+    /// Open a Discord server's privacy settings (DMs, message requests,
+    /// activity status, activity joining).
+    ServerPrivacy,
     /// A box to tick that keeps a Discord server's muted channels out of
     /// its channel list.
     HideMuted,
@@ -139,6 +150,9 @@ pub enum MenuChoice {
     /// Open a Discord server's settings, to the pages this account may
     /// change.
     ServerSettings,
+    /// Show a Discord server's boosts, as its Server Boosts row does; first
+    /// in its header's dropdown, as in Discord's client.
+    ServerBoost,
 }
 
 /// How long [`MenuChoice::Mute`] mutes for, as Discord's client offers.
@@ -326,6 +340,16 @@ impl AppState {
             }
             choices.extend(self.relationship_choices(person));
         }
+        // Before muting, as in Discord's group menu; Discord edits a group
+        // only while connected.
+        if discord
+            && room.person.is_none()
+            && !room.request
+            && room.capabilities.group_dms
+            && self.discord_online
+        {
+            choices.push(MenuChoice::EditGroup);
+        }
         if discord && !room.request {
             choices.push(if room.muted {
                 MenuChoice::Unmute
@@ -486,10 +510,14 @@ impl Application {
         self.state.navigation = navigation;
         // A room restored records the screen it replaces in the history, so
         // they go once it has.
-        let effects = self.restore_selection();
+        let mut effects = self.restore_selection();
         self.state.dm_screen = None;
         self.state.add_friend = None;
         self.state.browse = None;
+        self.state.onboarding = None;
+        if let Navigation::Server(id) = self.state.navigation.clone() {
+            effects.extend(self.maybe_open_onboarding(&id));
+        }
         effects
     }
 
@@ -508,27 +536,13 @@ impl Application {
                 .find(|server| server.channels.contains(&id))
                 .map(|server| Navigation::Server(server.id.clone()))
         };
-        // Crossing to another server or the direct messages restores a
-        // conversation there first, which is no stop of its own: the history
-        // notes the one that gives way to this conversation instead.
-        let crossing = !self.state.nav_walking
-            && navigation
-                .as_ref()
-                .is_some_and(|navigation| *navigation != self.state.navigation);
-        if crossing {
-            let previous = self.state.place();
-            self.state
-                .record_visit(previous, &HistoryPlace::Room(id.clone()));
-            self.state.nav_walking = true;
+        // It shows at once, as Discord's client goes straight to a link's
+        // channel: the conversation last open there doesn't show on the
+        // way, so a forum there isn't read. Showing it notes the history.
+        if let Some(navigation) = navigation {
+            self.state.navigation = navigation;
         }
-        let mut effects = navigation
-            .map(|navigation| self.dispatch(Action::Navigate(navigation)))
-            .unwrap_or_default();
-        effects.extend(self.select_showing(id, chat));
-        if crossing {
-            self.state.nav_walking = false;
-        }
-        effects
+        self.select_showing(id, chat)
     }
 
     /// Opens the quick switcher with nothing searched for, unless a dialog
@@ -614,6 +628,7 @@ impl Application {
     pub(super) fn thread_opened(&mut self, room: String, result: Result<(), String>) {
         if let Err(error) = result {
             let opening = self.pending_open.take_if(|pending| *pending == room);
+            self.pending_jump.take_if(|(target, _)| *target == room);
             let beside = self.pending_aside.take_if(|pending| *pending == room);
             if opening.is_some() || beside.is_some() {
                 self.state.notice = Some(error);
@@ -664,12 +679,9 @@ impl Application {
     }
 
     pub(super) fn message_from_profile(&mut self, user: String, text: String) -> Vec<Effect> {
-        if text.trim().is_empty()
-            || !self
-                .state
-                .person_choices(&user)
-                .contains(&MenuChoice::Message)
-        {
+        let me = self.state.discord_user.as_deref() == Some(user.as_str())
+            || self.state.account.as_deref() == Some(user.as_str());
+        if text.trim().is_empty() || me || !self.state.can_message(&user) {
             return vec![];
         }
         self.state.profile = None;
@@ -740,6 +752,11 @@ impl Application {
             .any(|room| self.state.selected.as_deref() == Some(room.as_str()))
         {
             self.state.caught_up = true;
+        }
+        // The inbox's messages of a room read go: those it has next time
+        // are new.
+        for room in &rooms {
+            self.state.unreads.remove(room);
         }
         rooms
             .into_iter()
@@ -861,6 +878,10 @@ impl Application {
     }
 
     pub(super) fn load_pictures(&mut self, urls: Vec<String>) -> Vec<Effect> {
+        // A marketplace row's icon is in the catalog's own bytes, not on a
+        // server: it is decoded here, and only the rows on screen ask for it.
+        #[cfg(feature = "plugins")]
+        let urls = self.plugin_icons(urls);
         let wanted: Vec<String> = urls
             .into_iter()
             .filter(|url| self.requested_pictures.insert(url.clone()))
@@ -952,14 +973,24 @@ impl Application {
     /// Selects a room; with `chat`, a voice channel shows its chat rather
     /// than its call.
     fn select_showing(&mut self, id: String, chat: bool) -> Vec<Effect> {
-        // A thread beside the channel goes when another room shows.
+        // A thread beside the channel goes when another room shows. A room a
+        // plugin shows beside stays, unless it's the one that shows.
         let changes = self.state.selected.as_ref() != Some(&id)
             && self
                 .state
                 .rooms
                 .iter()
                 .any(|room| room.id == id && self.state.in_scope(room));
-        let mut effects = if changes { self.close_aside() } else { vec![] };
+        let stays = self
+            .state
+            .aside
+            .as_ref()
+            .is_some_and(|aside| aside.split && aside.room != id);
+        let mut effects = if changes && !stays {
+            self.close_aside()
+        } else {
+            vec![]
+        };
         if changes {
             // As in Discord's client, a failed control's line goes with
             // the channel.
@@ -1003,6 +1034,7 @@ impl Application {
         self.state.dm_screen = None;
         self.state.add_friend = None;
         self.state.browse = None;
+        self.dismiss_onboarding();
         // Showing another room forgets a stream to watch in another call.
         self.state.pending_watch.take_if(|(room, _)| *room != id);
         // Discord's client counts each conversation opened.
@@ -1039,7 +1071,15 @@ impl Application {
         self.state.notice = None;
         self.state.messages = Arc::new(vec![]);
         self.visible_messages.clear();
+        // The member list is another room's now: what a plugin badged its
+        // people with goes with it.
+        #[cfg(feature = "plugins")]
+        {
+            self.visible_members.clear();
+            self.badges_rooms = None;
+        }
         self.state.members = None;
+        self.state.member_rows = None;
         // A voice channel's call leaves its chat's messages for later.
         if !self.state.preview
             && !voice_room
@@ -1048,6 +1088,7 @@ impl Application {
             let shown = self.shown.remove(index);
             self.state.messages = shown.messages;
             self.state.members = shown.members;
+            self.state.member_rows = shown.member_rows;
             self.state.room_ready = true;
             // Its commands' rows as they are now, not as they were.
             self.show_sent_commands();
@@ -1055,6 +1096,7 @@ impl Application {
         self.state.selection_version = self.state.selection_version.wrapping_add(1);
         // Typing is followed only in the open conversation, so what's known of others is stale.
         self.state.typing.clear();
+        self.forget_matrix_typing();
         self.state.mention_query = None;
         self.state.mention_groups.clear();
         self.state.found_members.clear();
@@ -1065,11 +1107,13 @@ impl Application {
             self.state.search = None;
         }
         self.state.add_people = None;
+        self.state.group_edit = None;
+        let mut effects = self.close_threads();
+        effects.extend(self.drop_voice_recording());
         self.state.topic = None;
         self.searched.clear();
         // The list of threads goes, as the popout does in Discord's client,
         // and so does a new thread's form.
-        let mut effects = self.close_threads();
         effects.extend(self.close_forum());
         self.state.new_thread = None;
         if self.state.preview {
@@ -1129,7 +1173,12 @@ impl Application {
 
     /// Closes the conversation on screen, leaving none selected.
     pub(super) fn deselect(&mut self) -> Vec<Effect> {
-        let mut effects = self.close_aside();
+        // A room a plugin shows beside stays, as on the friends list.
+        let mut effects = if self.state.aside.as_ref().is_some_and(|aside| aside.split) {
+            vec![]
+        } else {
+            self.close_aside()
+        };
         effects.extend(self.close_room());
         effects
     }
@@ -1146,6 +1195,7 @@ impl Application {
         self.held_unread = None;
         let mut effects = self.close_threads();
         effects.extend(self.close_forum());
+        effects.extend(self.drop_voice_recording());
         self.remember_view();
         self.state.selected = None;
         self.state.confirm_delete = None;
@@ -1172,13 +1222,30 @@ impl Application {
         self.state.notice = None;
         self.state.messages = Arc::new(vec![]);
         self.visible_messages.clear();
+        #[cfg(feature = "plugins")]
+        {
+            self.visible_members.clear();
+            self.badges_rooms = None;
+        }
         self.state.members = None;
+        self.state.member_rows = None;
         self.state.topic = None;
         self.state.selection_version = self.state.selection_version.wrapping_add(1);
+        self.forget_matrix_typing();
         if !self.state.preview {
             effects.push(Effect::Backend(Command::CloseRoom));
         }
         effects
+    }
+
+    /// Matrix says who types only in the open room, and closing it ends
+    /// that without a word, so its DMs' typing goes as it closes. Discord
+    /// says who types in every channel, and when they stop, so its DMs'
+    /// rows keep theirs.
+    fn forget_matrix_typing(&mut self) {
+        self.state
+            .typing_dms
+            .retain(|room| Network::of(room) == Network::Discord);
     }
 
     /// Shows the Matrix and Discord lists together, leaving a server or

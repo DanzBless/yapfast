@@ -53,6 +53,10 @@ pub struct Composer {
     pub draft: crate::field::Draft,
     /// The draft the core last had, to tell its own changes from ours.
     pub draft_known: String,
+    preview: Option<Preview>,
+    /// The caret and selection the core was last told.
+    #[cfg(feature = "plugins")]
+    pub caret_known: Option<(usize, Option<(usize, usize)>)>,
     /// Whether the composer's field has the keys, which its outline shows.
     pub focused: bool,
     /// The message being edited in its row (the core's `edit`), and the
@@ -88,6 +92,7 @@ pub enum Event {
     Suggestion(usize),
     CancelReply,
     TogglePing,
+    TogglePreview(Writing),
     /// The message request's Accept (true) or Ignore.
     Answer(bool),
     /// The +.
@@ -110,6 +115,10 @@ pub enum Event {
     CommandFileChosen(usize, String),
     /// The commands' list scrolled to this far down.
     CommandsScrolled(f32),
+    /// Voice message recording controls in the composer.
+    StartVoiceRecording,
+    CancelVoiceRecording,
+    SendVoiceRecording,
 }
 
 /// What the composer shows for the open room, from the core's state.
@@ -118,13 +127,12 @@ pub struct Look {
     /// Discord's one bar in place of the composer, where this account may
     /// not write.
     pub locked: bool,
-    /// The line on the strip over it: why it can't send, or nothing; with
-    /// Matrix, whether the room is end-to-end encrypted, under a lock if
-    /// it is.
+    /// The line on the strip over it: why it can't send, or nothing; in
+    /// an end-to-end encrypted Matrix room, under a lock.
     pub hint: String,
-    /// The hint only informs, as the line on encryption does: someone
-    /// typing takes its place.
-    pub note: bool,
+    /// The hint says Discord refused the saved login: "Link again" follows
+    /// it.
+    pub relink: bool,
     pub encrypted: bool,
     /// A message request's title, answered in place of the composer.
     pub request: Option<String>,
@@ -179,7 +187,14 @@ pub fn composer_top(app: &App) -> f32 {
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
     match event {
-        Event::Field(which, event) => field_event(app, which, event),
+        Event::Field(which, event) => {
+            let task = field_event(app, which, event);
+            #[cfg(feature = "plugins")]
+            if which == Writing::Draft {
+                report_caret(app);
+            }
+            task
+        }
         Event::Pasted(which, pasted) => {
             if pasted.is_some() {
                 let draft = writing(app.ctx(), which);
@@ -208,6 +223,12 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
                 .dispatch(Action::ToggleReplyPing { aside: false });
             Task::batch([app.sync(), refocus(app)])
         }
+        Event::TogglePreview(which) => {
+            if !close_preview(&mut app.composer, which) {
+                app.composer.preview = draft_preview(app, which, Vec::new());
+            }
+            operation::focus(crate::thread::field_id(which))
+        }
         Event::Answer(accept) => {
             app.client.dispatch(Action::AnswerRequest(accept));
             Task::batch([app.sync(), refocus(app)])
@@ -232,6 +253,18 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             app.sync()
         }
         Event::Uploads(event) => crate::uploads::update(app, event),
+        Event::StartVoiceRecording => {
+            app.client.dispatch(Action::StartVoiceRecording);
+            app.sync()
+        }
+        Event::CancelVoiceRecording => {
+            app.client.dispatch(Action::CancelVoiceRecording);
+            Task::batch([app.sync(), refocus(app)])
+        }
+        Event::SendVoiceRecording => {
+            app.client.dispatch(Action::SendVoiceRecording);
+            Task::batch([app.sync(), refocus(app)])
+        }
         Event::CommandOption(index) => {
             Task::batch([crate::commands::focus_option(app, index), refocus(app)])
         }
@@ -262,7 +295,7 @@ pub fn refocus(app: &App) -> Task<Message> {
     }
     // The picture viewer and a video full screen keep them from the
     // fields under them.
-    if app.client.state().viewer.is_some() || app.playback.clip_full {
+    if app.viewer.is_open(app.client.state()) || app.playback.clip_full {
         return operation::focus(crate::app::NOBODY);
     }
     // A popover's field, while it's open.
@@ -363,7 +396,7 @@ fn composer_covered(app: &App) -> bool {
         || app.inbox.is_some()
         || state.select_menu.is_some()
         || state.forwarding.is_some()
-        || state.viewer.is_some()
+        || app.viewer.is_open(state)
 }
 
 /// The thread beside the channel's composer was written in last, and
@@ -379,6 +412,8 @@ fn field_event(app: &mut App, which: Writing, event: field::Event) -> Task<Messa
     // or the channel's.
     if matches!(which, Writing::Draft | Writing::Aside) {
         app.composer.writing_last = which;
+        // Plugins hear typing go into or out of a split (`beside_focus`).
+        crate::thread::tell_beside_focus(app);
     }
     match event {
         field::Event::Edited(text, caret) => {
@@ -473,6 +508,17 @@ fn field_event(app: &mut App, which: Writing, event: field::Event) -> Task<Messa
                 "Select All",
                 Icon::TextSelect,
             ));
+            // What plugins add to the composer's menu.
+            #[cfg(feature = "plugins")]
+            if which == Writing::Draft
+                && let Some(room) = app.client.state().selected.clone()
+            {
+                rows.extend(crate::plugins_ui::rows_here(
+                    app,
+                    yapfast_core::plugins::ui::Target::Composer,
+                    &room,
+                ));
+            }
             app.win.menu = Some(Menu::new(at, rows).width(crate::menus::FIELD_WIDTH));
             operation::focus(NOBODY)
         }
@@ -519,10 +565,34 @@ fn paste(app: &App, which: Writing) -> Task<Message> {
         |staged: &[yapfast_core::chat::Staged]| staged.len() >= yapfast_core::chat::MAX_FILES;
     let files_go = match which {
         // A forum's files go with its post, as dropped ones do.
-        Writing::Draft | Writing::NewPost => state.can_attach() || full(state.staged()),
-        Writing::Aside => state.aside_can_attach() || full(state.aside_staged()),
+        Writing::Draft | Writing::NewPost => {
+            state.can_attach()
+                || state.can_write()
+                    && !state.preview
+                    && state.selected_room().is_some_and(|room| room.can_attach)
+                    && full(state.staged())
+        }
+        Writing::Aside => {
+            state.aside_can_attach()
+                || state
+                    .aside
+                    .as_ref()
+                    .is_some_and(|aside| state.can_write_in(&aside.room))
+                    && !state.preview
+                    && state.aside_room().is_some_and(|room| room.can_attach)
+                    && full(state.aside_staged())
+        }
         Writing::NewThread => {
-            state.can_attach_first() || state.new_thread().is_some_and(|form| full(&form.files))
+            state.can_attach_first()
+                || state.new_thread().is_some_and(|form| {
+                    !form.starting
+                        && !state.preview
+                        && state
+                            .rooms
+                            .iter()
+                            .any(|room| room.id == form.room && room.can_attach)
+                        && full(&form.files)
+                })
         }
         Writing::Edit => false,
     };
@@ -540,18 +610,23 @@ fn paste(app: &App, which: Writing) -> Task<Message> {
 }
 
 /// The + opens Discord's menu where threads or polls can start, and the
-/// file dialog elsewhere.
+/// file dialog elsewhere. Without Attach Files the menu leaves Upload a
+/// File out, as Discord's client does.
 fn plus(app: &mut App) -> Task<Message> {
     let look = composer_look(app.ctx());
     if !look.plus {
         return crate::uploads::attach(app);
     }
-    let mut rows = vec![MenuRow {
-        disabled: !look.attach,
-        subtitle: None,
-        check: crate::controls::Check::None,
-        ..MenuRow::new(MenuAct::Upload, "Upload a File", Icon::File)
-    }];
+    let mut rows = Vec::new();
+    let state = app.client.state();
+    if state.selected_room().is_some_and(|room| room.can_attach) {
+        rows.push(MenuRow {
+            disabled: !look.attach,
+            subtitle: None,
+            check: crate::controls::Check::None,
+            ..MenuRow::new(MenuAct::Upload, "Upload a File", Icon::File)
+        });
+    }
     if app.client.app.can_start_threads() {
         rows.push(MenuRow {
             disabled: false,
@@ -568,6 +643,15 @@ fn plus(app: &mut App) -> Task<Message> {
             ..MenuRow::new(MenuAct::NewPoll, "Create Poll", Icon::ChartBar)
         });
     }
+    // What plugins add to the attach menu.
+    #[cfg(feature = "plugins")]
+    if let Some(room) = app.client.state().selected.clone() {
+        rows.extend(crate::plugins_ui::rows_here(
+            app,
+            yapfast_core::plugins::ui::Target::Attach,
+            &room,
+        ));
+    }
     let at = iced::Point::new(
         crate::conversation::chat_left(app)
             + app.theme.spacing().chat_padding.unwrap_or(GUTTER)
@@ -576,6 +660,23 @@ fn plus(app: &mut App) -> Task<Message> {
     );
     app.win.menu = Some(Menu::new(at, rows).anchor(crate::widgets::Anchor::Bottom));
     operation::focus(NOBODY)
+}
+
+/// Tells the core where the draft's caret is and what it selects, when that
+/// changed, for a plugin's `composer.get_draft` with `detail`.
+#[cfg(feature = "plugins")]
+fn report_caret(app: &mut App) {
+    let now = (app.composer.draft.caret(), app.composer.draft.span());
+    if app.composer.caret_known == Some(now) {
+        return;
+    }
+    app.composer.caret_known = Some(now);
+    app.client.dispatch(Action::Plugin(
+        yapfast_core::application::plugins::Action::Caret {
+            caret: now.0,
+            selection: now.1,
+        },
+    ));
 }
 
 /// Enter: the draft sent. The core empties the draft once the message is
@@ -654,6 +755,128 @@ pub fn edited(app: &mut App, which: Writing, text: String, caret: usize) {
     crate::suggest::caret_moved(app, which, &kept, caret);
 }
 
+struct Preview {
+    which: Writing,
+    body: crate::markdown::Body,
+    revealed: Vec<usize>,
+}
+
+pub(crate) const PREVIEW_ITEM: &str = "";
+
+fn draft_preview(app: &App, which: Writing, revealed: Vec<usize>) -> Option<Preview> {
+    let ctx = app.ctx();
+    if which == Writing::Draft && ctx.state.command_draft().is_some() {
+        return None;
+    }
+    let draft = writing(ctx, which).text();
+    if draft.trim().is_empty() {
+        return None;
+    }
+    // Laid out as the timeline lays out a sent message, by Discord's rules.
+    let mut body = crate::markdown::parse(
+        &draft,
+        &[],
+        crate::theme::rgb(app.theme.mention),
+        PREVIEW_ITEM,
+        |index| revealed.contains(&index),
+    );
+    crate::markdown::link_emoji(&mut body, &[], crate::picker::drawn);
+    Some(Preview {
+        which,
+        body,
+        revealed,
+    })
+}
+
+impl Composer {
+    fn preview_for(&self, which: Writing) -> Option<&Preview> {
+        self.preview
+            .as_ref()
+            .filter(|preview| preview.which == which)
+    }
+}
+
+pub(crate) fn close_preview(composer: &mut Composer, which: Writing) -> bool {
+    if composer.preview_for(which).is_some() {
+        composer.preview = None;
+        return true;
+    }
+    false
+}
+
+pub(crate) fn update_preview(app: &mut App, which: Writing) {
+    if app.composer.preview_for(which).is_some() {
+        app.composer.preview = draft_preview(app, which, Vec::new());
+    }
+}
+
+pub(crate) fn reveal_preview(app: &mut App, index: usize) {
+    if let Some(mut preview) = app.composer.preview.take() {
+        if preview.revealed.contains(&index) {
+            app.composer.preview = Some(preview);
+            return;
+        }
+        preview.revealed.push(index);
+        app.composer.preview = draft_preview(app, preview.which, preview.revealed);
+    }
+}
+
+pub(crate) fn preview_button(
+    ctx: crate::ctx::Ctx<'_>,
+    which: Writing,
+    enabled: bool,
+) -> Element<'static, Message> {
+    let theme = ctx.look.theme;
+    let shown = ctx.composer.preview_for(which).is_some();
+    composer_button(
+        ctx,
+        if shown { Icon::EyeOff } else { Icon::Eye },
+        if shown {
+            "Hide preview"
+        } else {
+            "Preview formatting"
+        },
+        22,
+        if shown { theme.text } else { theme.secondary },
+        (enabled && !writing(ctx, which).is_empty())
+            .then_some(Message::Write(Event::TogglePreview(which))),
+    )
+}
+
+pub(crate) fn preview_view(ctx: crate::ctx::Ctx<'_>, which: Writing) -> Element<'_, Message> {
+    let Some(preview) = ctx.composer.preview_for(which) else {
+        return Space::new().into();
+    };
+    let theme = ctx.look.theme;
+    let body = ctx.body_view(
+        &preview.body,
+        usize::MAX,
+        crate::markdown::FIRST_PART,
+        crate::markdown::Look {
+            size: crate::message::text_size(ctx),
+            line_height: crate::message::line_height(ctx),
+            ink: theme.text,
+        },
+    );
+    let content = container(
+        crate::widgets::scroll_view(container(body).padding([4, 10]))
+            .style(crate::style::scrollbar(theme)),
+    )
+    .max_height((ctx.look.window.height * 0.25).min(200.0));
+    let panel = container(
+        column![
+            container(text("Preview").size(12).font(BOLD).color(theme.secondary))
+                .padding(Padding::ZERO.left(10)),
+            content,
+        ]
+        .spacing(4),
+    )
+    .width(Length::Fill)
+    .padding([8, 0])
+    .style(move |_| crate::style::outlined(theme.sunken, theme.outline_field, 6.0));
+    container(panel).padding([8, 10]).width(Length::Fill).into()
+}
+
 /// The core's draft or edit takes a field's text.
 fn keep_text(app: &mut App, which: Writing, text: String) {
     match which {
@@ -681,6 +904,7 @@ fn keep_text(app: &mut App, which: Writing, text: String) {
         }
         Writing::NewPost => crate::forum::forum_body(app, text),
     }
+    update_preview(app, which);
 }
 
 /// Puts `text` in a field with the caret at `caret`, and in the core's
@@ -730,7 +954,7 @@ pub fn composer_look(ctx: crate::ctx::Ctx<'_>) -> Look {
         .map(|until| {
             format!(
                 "You're timed out in this server until {}.",
-                crate::place_menus::until(until / 1000, ctx.layout.prefs.twelve_hour_clock)
+                crate::place_menus::until(until / 1000, ctx.layout.prefs.twelve_hour())
             )
         });
     let request = room.filter(|room| room.request).map(|room| {
@@ -744,51 +968,39 @@ pub fn composer_look(ctx: crate::ctx::Ctx<'_>) -> Look {
         && !state.preview
         && discord
         && room.is_some_and(|room| !room.request && (room.read_only || room.locked));
-    // Without Matrix everything is Discord, so the lines on encryption
-    // say nothing new; what stops sending still shows.
-    let discord_only = !cfg!(feature = "matrix");
-    // Each with whether it only informs, as the lines on encryption do,
-    // rather than saying why this account can't send.
-    let (hint, note) = if room.is_none() {
-        ("Choose a DM or server channel to write a message.", false)
-    } else if state.preview {
-        ("", false)
-    } else if request.is_some() {
-        if discord_only {
-            ("", false)
-        } else {
-            ("Discord · not end-to-end encrypted.", true)
-        }
+    // Why this account can't send, or nothing. The Matrix device's
+    // verification and a room's encryption say nothing of a Discord
+    // channel.
+    let hint = if room.is_none() {
+        "Choose a DM or server channel to write a message."
+    } else if state.preview || request.is_some() || locked {
+        ""
     } else if let Some(timed_out) = &timed_out {
-        (timed_out.as_str(), false)
-    } else if locked {
-        ("", false)
+        timed_out.as_str()
+    } else if let Some(stopped) = state.discord_stopped.as_ref().filter(|_| discord) {
+        stopped.reason.as_str()
     } else if discord && !state.discord_online {
-        ("Discord is disconnected. Yapfast is reconnecting.", false)
-    } else if discord_only {
-        ("", false)
+        "Discord is disconnected. Yapfast is reconnecting."
     } else if discord {
-        (
-            "Discord · not end-to-end encrypted. Enter to send, Shift+Enter for a new line.",
-            true,
-        )
+        ""
     } else if !state.trusted {
-        ("Sending is locked until this device is verified.", false)
-    } else if room.is_some_and(|room| room.encrypted) {
-        (
-            "End-to-end encrypted. Enter to send, Shift+Enter for a new line.",
-            true,
-        )
+        "Sending is locked until this device is verified."
+    } else if room.is_some_and(|room| !room.encrypted) {
+        "Unencrypted room. Reading only in this build."
     } else {
-        ("Unencrypted room. Reading only in this build.", false)
+        ""
     };
+    let relink = state
+        .discord_stopped
+        .as_ref()
+        .is_some_and(|stopped| stopped.relink && hint == stopped.reason);
     let hint = hint.to_owned();
     Look {
         enabled,
         locked,
         encrypted: room.is_some_and(|room| room.encrypted),
         hint,
-        note,
+        relink,
         request,
         attach: state.can_attach(),
         plus: ctx.app.can_start_threads() || ctx.app.can_create_polls(),
@@ -804,26 +1016,44 @@ pub fn composer_button(
     tint: iced::Color,
     message: Option<Message>,
 ) -> Element<'static, Message> {
+    composer_face(ctx.look, icon, label, glyph, tint, message)
+}
+
+/// [`composer_button`] for any message: 32 px, `glyph` px of `icon` in
+/// `tint` (faded without a message), the overlay's wash under the pointer,
+/// `label` in its tooltip. A plugin's buttons beside the composer are drawn
+/// with it.
+pub fn composer_face<'a, M: Clone + 'a>(
+    look: crate::look::Look<'_>,
+    icon: Icon,
+    label: impl text::IntoFragment<'a>,
+    glyph: u32,
+    tint: iced::Color,
+    message: Option<M>,
+) -> Element<'a, M> {
     let tint = if message.is_some() {
         tint
     } else {
         faded(tint, 0.45)
     };
-    let face = ctx.look.glyph(icon, glyph, tint).boxed(32);
+    let face = look.glyph(icon, glyph, tint).boxed(32);
     let face = button(face)
         .padding(0)
         .width(32)
         .height(32)
         .on_press_maybe(message)
-        .style(lit_style(None, ctx.look.theme.wash(0.1), 6.0));
+        .style(lit_style(None, look.theme.wash(0.1), 6.0));
     tooltip(
         face,
-        controls::tip(ctx.look.theme, label),
+        controls::tip(look.theme, label),
         tooltip::Position::Top,
     )
     .gap(6)
     .into()
 }
+
+/// The glyph size of the composer's own buttons (GIF, sticker, emoji).
+pub const COMPOSER_GLYPH: u32 = 22;
 
 /// The composer in two: the typing strip, and the rest under it (the
 /// bars, the box and the foot), each in the composer's gutters. A theme's
@@ -846,6 +1076,20 @@ pub fn parts<'a>(ctx: crate::ctx::Ctx<'a>) -> (Element<'a, Message>, Element<'a,
                 .color(ink)
                 .wrapping(text::Wrapping::None),
         );
+        if look.relink {
+            let theme = ctx.look.theme;
+            line = line.push(
+                button(
+                    text("Link again")
+                        .size(crate::typing::SIZE)
+                        .font(MEDIUM)
+                        .wrapping(text::Wrapping::None),
+                )
+                .padding(0)
+                .on_press(Message::Accounts(crate::accounts::Event::Relink))
+                .style(controls::ink_style(theme.link, theme.accent_hover)),
+            );
+        }
         container(line)
             .padding(Padding::ZERO.left(crate::typing::EDGE))
             .width(Length::Fill)
@@ -853,7 +1097,22 @@ pub fn parts<'a>(ctx: crate::ctx::Ctx<'a>) -> (Element<'a, Message>, Element<'a,
             .into()
     });
     let gutter = ctx.look.theme.spacing().chat_padding.unwrap_or(GUTTER);
-    let strip = container(crate::typing::strip(ctx, hint, look.note))
+    // A list of suggestions over the composer covers who's typing, as
+    // Discord's does: the strip keeps its room without the typing line, so
+    // it never shows cut in the gap under the list. Why this account can't
+    // send still shows.
+    let strip = if crate::suggest::shown(ctx, Writing::Draft) {
+        match hint {
+            Some(hint) => crate::typing::strip(ctx, Some(hint)),
+            None => Space::new()
+                .width(Length::Fill)
+                .height(crate::typing::STRIP)
+                .into(),
+        }
+    } else {
+        crate::typing::strip(ctx, hint)
+    };
+    let strip = container(strip)
         .padding(Padding::ZERO.left(gutter).right(gutter))
         .into();
     let mut compose = column![];
@@ -1016,6 +1275,36 @@ impl crate::widgets::Hooks<Message> for KeyCap {
     }
 }
 
+/// The composer's own buttons a plugin may hide (`composer.plus`,
+/// `composer.gif`, `composer.sticker`, `composer.emoji`).
+#[derive(Clone, Copy)]
+enum Hidden {
+    Plus,
+    Gif,
+    Sticker,
+    Emoji,
+}
+
+/// Whether a plugin hides one of the composer's own buttons.
+fn hides(ctx: crate::ctx::Ctx<'_>, which: Hidden) -> bool {
+    #[cfg(feature = "plugins")]
+    {
+        use yapfast_core::plugins::ui::Part;
+        let part = match which {
+            Hidden::Plus => Part::ComposerPlus,
+            Hidden::Gif => Part::ComposerGif,
+            Hidden::Sticker => Part::ComposerSticker,
+            Hidden::Emoji => Part::ComposerEmoji,
+        };
+        crate::plugins_ui::hides(ctx.plugins_ui, part)
+    }
+    #[cfg(not(feature = "plugins"))]
+    {
+        let _ = (ctx, which);
+        false
+    }
+}
+
 /// The box with the field and its buttons, and the suggestions over it.
 fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Message> {
     let theme = ctx.look.theme;
@@ -1026,6 +1315,9 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
     let name = &header.name;
     let placeholder = if replying {
         "Write a reply".to_owned()
+    } else if header.direct && ctx.privacy.covers(crate::privacy::Detail::DisplayNames) {
+        // Streamer mode keeps who a DM is with out of the field too.
+        "Message".to_owned()
     } else {
         match (header.direct, header.one_to_one, header.thread) {
             (true, true, _) => format!("Message @{name}"),
@@ -1087,19 +1379,25 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
             theme.secondary
         }
     };
-    let plus = keyed_button(
-        ctx,
-        KeySlot::Plus,
-        Icon::Add,
-        if look.plus {
-            "More options"
-        } else {
-            "Attach files"
-        },
-        27,
-        theme.secondary,
-        (look.attach || look.plus).then_some(Message::Write(Event::Plus)),
-    );
+    // A plugin may hide the composer's own buttons (`composer.plus`,
+    // `composer.gif`, `composer.sticker`, `composer.emoji`); the field and
+    // Send stay.
+    let hidden = |which: Hidden| hides(ctx, which);
+    let plus = (!hidden(Hidden::Plus)).then(|| {
+        keyed_button(
+            ctx,
+            KeySlot::Plus,
+            Icon::Add,
+            if look.plus {
+                "More options"
+            } else {
+                "Attach files"
+            },
+            27,
+            theme.secondary,
+            (look.attach || look.plus).then_some(Message::Write(Event::Plus)),
+        )
+    });
     let opens = |tab: Tab| {
         look.enabled
             .then_some(Message::OpenPicker(Target::Composer, tab))
@@ -1107,42 +1405,77 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
     // As Discord's: the GIFs, the stickers, then the emoji, in one
     // picker, in a Discord room.
     let mut buttons = row![].spacing(6).align_y(Alignment::End);
+    // The formatting preview leads the row, the voice message after it.
+    if !commanding {
+        buttons = buttons.push(lift(preview_button(ctx, Writing::Draft, look.enabled)));
+    }
+    let can_voice = look.enabled && ctx.app.can_record_voice_messages();
+    if can_voice {
+        buttons = buttons.push(lift(
+            ctx.look
+                .icon_button(
+                    Icon::Mic,
+                    "Record voice message",
+                    Some(Message::Write(Event::StartVoiceRecording)),
+                )
+                .size(32.0, 22)
+                .into(),
+        ));
+    }
     let state = ctx.state;
     // A theme can draw a key under each button (Bubblegum's candy keys);
     // the preview, which has no GIFs or stickers, still shows a button
     // with a key of its own, greyed, so no key is left without its glyph.
     let keyed = |slot: KeySlot| state.preview && ctx.themes.composer_key(&theme.id, slot).is_some();
-    if state.can_pick_gifs() || keyed(KeySlot::Gif) {
+    if (state.can_pick_gifs() || keyed(KeySlot::Gif)) && !hidden(Hidden::Gif) {
         buttons = buttons.push(lift(keyed_button(
             ctx,
             KeySlot::Gif,
             Icon::Gif,
             "Open GIF picker",
-            22,
+            COMPOSER_GLYPH,
             tint(Tab::Gifs),
             opens(Tab::Gifs).filter(|_| state.can_pick_gifs()),
         )));
     }
-    if state.can_pick_stickers() || keyed(KeySlot::Sticker) {
+    if (state.can_pick_stickers() || keyed(KeySlot::Sticker)) && !hidden(Hidden::Sticker) {
         buttons = buttons.push(lift(keyed_button(
             ctx,
             KeySlot::Sticker,
             Icon::Sticker,
             "Open sticker picker",
-            22,
+            COMPOSER_GLYPH,
             tint(Tab::Stickers),
             opens(Tab::Stickers).filter(|_| state.can_pick_stickers()),
         )));
     }
-    let emoji = buttons.push(lift(keyed_button(
-        ctx,
-        KeySlot::Emoji,
-        Icon::Smile,
-        "Add an emoji",
-        22,
-        tint(Tab::Emoji),
-        opens(Tab::Emoji),
-    )));
+    // A plugin's buttons sit with Yapfast's own, before the emoji's. They
+    // answer about the open room, as the composer's `composer.*` calls do.
+    #[cfg(feature = "plugins")]
+    {
+        let subject = ctx
+            .state
+            .selected_room()
+            .map_or("", |room| room.id.as_str());
+        if let Some(plugins) = crate::plugin_slots::composer_buttons(ctx, subject) {
+            buttons = buttons.push(lift(plugins));
+        }
+    }
+    if !hidden(Hidden::Emoji) {
+        buttons = buttons.push(lift(keyed_button(
+            ctx,
+            KeySlot::Emoji,
+            Icon::Smile,
+            "Add an emoji",
+            COMPOSER_GLYPH,
+            tint(Tab::Emoji),
+            opens(Tab::Emoji),
+        )));
+    }
+    let recording = state
+        .voice_recording
+        .as_ref()
+        .filter(|rec| state.selected.as_deref() == Some(rec.room.as_str()));
     // A theme's prompt before the words, such as `$`.
     let prompt = ctx
         .themes
@@ -1158,16 +1491,75 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
             )
             .padding(Padding::ZERO.bottom(12))
         });
-    let mut line = row![lift(plus)];
-    if let Some(prompt) = prompt {
-        line = line.push(prompt);
-    }
-    let line = line
-        .push(field)
-        .push(emoji)
-        .spacing(6)
-        .align_y(Alignment::End)
-        .padding(Padding::ZERO.left(INSET).right(8));
+    let line: Element<'a, Message> = if let Some(rec) = recording {
+        let secs = rec.duration_ms / 1000;
+        let clock = format!("{}:{:02}", secs / 60, secs % 60);
+        let mut bars = row![].spacing(2).align_y(Alignment::Center);
+        for &level in &rec.levels {
+            let h = 4.0 + (f32::from(level) / 255.0) * 18.0;
+            bars = bars.push(
+                container(Space::new().width(3).height(h))
+                    .style(move |_| crate::style::rounded(theme.accent, 1.5)),
+            );
+        }
+        let status: Element<'a, Message> = if rec.sending {
+            text("Sending voice message...")
+                .size(14)
+                .color(theme.muted)
+                .into()
+        } else {
+            row![
+                container(Space::new().width(10).height(10))
+                    .style(move |_| crate::style::rounded(theme.danger, 5)),
+                text(clock)
+                    .size(14)
+                    .font(crate::fonts::SEMIBOLD)
+                    .color(theme.text),
+                container(bars)
+                    .width(Length::Fill)
+                    .height(24)
+                    .align_y(Alignment::Center)
+                    .clip(true),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+        };
+        row![
+            ctx.look
+                .icon_button(
+                    Icon::Trash,
+                    "Cancel recording",
+                    (!rec.sending).then_some(Message::Write(Event::CancelVoiceRecording)),
+                )
+                .size(32.0, 20),
+            container(status).width(Length::Fill),
+            controls::action(
+                theme,
+                if rec.sending { "Sending..." } else { "Send" },
+                controls::Kind::Primary,
+                (!rec.sending).then_some(Message::Write(Event::SendVoiceRecording)),
+            ),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding([6, 10])
+        .into()
+    } else {
+        let mut line = row![];
+        if let Some(plus) = plus {
+            line = line.push(lift(plus));
+        }
+        if let Some(prompt) = prompt {
+            line = line.push(prompt);
+        }
+        line.push(field)
+            .push(buttons)
+            .spacing(6)
+            .align_y(Alignment::End)
+            .padding(Padding::ZERO.left(INSET).right(8))
+            .into()
+    };
     let ground = if look.enabled {
         theme.token_colour("composer", theme.composer)
     } else {
@@ -1192,7 +1584,7 @@ fn composer_box<'a>(ctx: crate::ctx::Ctx<'a>, look: &Look) -> Element<'a, Messag
         border.width = 0.0;
     }
     let shadow = theme.surface_shadow("composer", iced::Shadow::default());
-    let mut inside = column![];
+    let mut inside = column![preview_view(ctx, Writing::Draft)];
     if let Some(tray) = crate::uploads::tray(ctx) {
         inside = inside.push(tray);
     }
@@ -1284,7 +1676,9 @@ pub fn reply_bar_for<'a>(
         text(if reply.ping { "@ On" } else { "@ Off" })
             .size(13)
             .font(BOLD)
-            .color(ink),
+            .color(ink)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
     )
     .padding([0, 8])
     .height(28)

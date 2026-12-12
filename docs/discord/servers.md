@@ -66,6 +66,18 @@ copying them.
   /guilds/{id}/members/{user}` with `communication_disabled_until`. Someone
   timed out is offered Remove timeout instead, which sends null, and the
   member list marks them with a red clock beside their name.
+- Their messages carry a red clock before their name too, but only for an
+  account with Moderate Members in the server (not the channel) that
+  outranks them, as Discord's client asks before it draws one
+  (`canManageUser(MODERATE_MEMBERS, author, guild)` in its message header):
+  never on the owner, oneself, or someone whose highest role is as high.
+  Its tooltip reads "This is only visible to moderators and indicates this
+  user is timed out." The open channel works the permission out once a
+  publish (`Rendering::moderates`), and looks an author's roles up only
+  while the names say they're timed out (`shown_timeout`); a member update
+  that starts or ends a timeout changes the names' version, so the
+  channel's messages render again. The end itself wakes nothing: the row
+  checks it when it's drawn, as Discord's client checks it when it renders.
 - Kick needs Kick Members and outranking them: a confirmation with a reason,
   then `DELETE /guilds/{id}/members/{user}`.
 - Ban needs Ban Members and outranking them: how far back their messages go
@@ -190,9 +202,10 @@ client also offers a server without the permission when it has a vanity
 URL, and sends that instead; Yapfast doesn't keep servers' vanity codes, so it
 leaves those out.
 
-## Joining by invite
+## Joining by invite and creating a server
 
-The "+" at the foot of the server rail opens Join a Server, which takes an
+The "+" at the foot of the server rail opens Join a Server (with a **Create a
+Server** button to switch to server creation), which takes an
 invite link or a bare code, a server's vanity code too, as Discord's dialog
 does: `discord.gg/{code}`, or `/invite/{code}` on discord.com, discordapp.com,
 canary and ptb, with any query left off; otherwise the last part after a `/`
@@ -201,12 +214,21 @@ without the field, even when the link's text says something else, instead
 of the browser. Either looks the invite up first and shows its server,
 icon, and how many members it has and how many are online, or the channel
 when it has fewer than five members and none online, as Discord's invite
-card does; nothing joins until the Join in Browser click.
+card does; nothing joins until the Join in Browser click. Editing the
+code in the manual join form clears the preview until the new code has
+been looked up, so a response for the discarded code cannot confirm the
+new invite.
 
 - `GET /invites/{code}?with_counts=true&with_expiration=true&with_permissions=true`,
   as Discord's client resolves an invite, with `&inputValue=` and what was
   typed into the dialog when it was. An invite that isn't to a server's
   channel, such as a friend invite, is refused.
+- **Create a Server** lets the user enter a server name (2–100 characters) and
+  optionally upload an icon (cropped to a 512×512 square off the UI thread with
+  live preview), then sends `POST /guilds` with Discord's default template
+  (`2TffvPucqHkN`), as Discord's "Create My Own" does. The name starts as
+  "{name}'s server" after the Discord account's name, as Discord's client
+  suggests, and the new server opens once its `GUILD_CREATE` lists it.
 
 An invite to a server the account is in opens the server instead of
 joining, at once for a link; the dialog says so and its button opens it.
@@ -222,8 +244,33 @@ refusal in the dialog.
 
 The in-app join stays in the code, unreached: `POST /invites/{code}` with
 `{"session_id": ...}` and Discord's `X-Context-Properties`, its captcha,
-its refusals, and a server form (`show_verification_form`) sent to
-Discord's web app (`application/join.rs`, `invite.rs`).
+and its refusals (`application/join.rs`, `invite.rs`).
+
+## Server onboarding and membership verification
+
+When a server enables onboarding prompts (`GUILD_ONBOARDING` and
+`GUILD_ONBOARDING_HAS_PROMPTS`) and this account's guild member flags have
+`STARTED_ONBOARDING` (`1 << 3`) without `COMPLETED_ONBOARDING` (`1 << 1`),
+as Discord's client checks before taking a member back to onboarding (a
+member from before the server turned it on has neither), or when its
+member record is still
+`pending` under `MEMBER_VERIFICATION_GATE_ENABLED`, opening the server opens
+the onboarding and membership verification flow in place of the conversation
+(`yapfast-discord/src/onboarding.rs`, `application/onboarding.rs`,
+`yapfast-iced/src/onboarding.rs`).
+
+- `GET /guilds/{id}/onboarding` loads the server's prompts and options;
+  `POST /guilds/{id}/onboarding-responses` submits initial answers (or `PUT`
+  when re-editing answers later via Browse Channels → Customize, the name of
+  the tab Discord's client keeps them on) with
+  `onboarding_responses`, `onboarding_prompts_seen`, and
+  `onboarding_responses_seen`.
+- `GET /guilds/{id}/member-verification?with_guild=false` loads the server's
+  rules and verification fields (`TERMS`, `TEXT_INPUT`, `PARAGRAPH`,
+  `MULTIPLE_CHOICE`), and `PUT /guilds/{id}/requests/@me` submits the filled
+  form so Discord clears `pending` via `GUILD_MEMBER_UPDATE`.
+- Dismissing the flow keeps a banner above the server's channels so the user
+  can reopen and complete it at any time.
 
 ## Event links
 
@@ -294,15 +341,21 @@ Discord also shows the scallop at level 0 once a server has a boost ("No
 Level"); Yapfast doesn't.
 
 When the owner shows the boost progress bar (`premium_progress_bar_enabled`),
-a 26px pill under the header reads "Boost Goal" and "N/33 Boosts", with a pink
-fill for the share of the goal reached. `N` is `premium_subscription_count`
-from GUILD_CREATE and GUILD_UPDATE. The 33 is what Discord's own client
+a 26px pill under the header reads "Boost Goal" and "N/33 Boosts", then a
+chevron, in a row from its start as Discord's, over a pink fill inside the
+pill for the share of the goal reached, as Discord's progress bar draws it.
+In a narrow sidebar "Boost Goal" stays whole: the count drops "Boosts" first
+("7/33"), then the chevron goes, and only then is "Boost Goal" cut with "…".
+`N` is `premium_subscription_count` from GUILD_CREATE and GUILD_UPDATE. The 33 is what Discord's own client
 showed for a server without boosts; it has no per-level goals here.
 
-Under the header, in a server with events, or one where this account may
-create them (Create Events, or Administrator; Manage Events alone isn't
-enough in Discord's client, and a plain member sees no row), a 58px row reads
-"Events" or "N Events" with a calendar icon, where N
+Under the header, rows drawn as channel rows (32px, a 20px icon, 38px apart),
+then a line, head the channel list as in Discord's client: "Events", or "N
+Events", with a calendar icon, in a server with events or one where this
+account may create them (Create Events, or Administrator; Manage Events alone
+isn't enough in Discord's client, and a plain member sees no row); and
+"Server Boosts" with a gem, for an administrator only, as Discord's client
+asks. N
 counts the scheduled events that haven't ended (status 1 scheduled or 2
 active). They come from `guild_scheduled_events` in GUILD_CREATE and are kept
 current by GUILD_SCHEDULED_EVENT_CREATE, UPDATE and DELETE. Clicking the row
@@ -310,6 +363,15 @@ opens a menu (a single "No upcoming events" row when there are none) with one ro
 start time (12 or 24 hours as the clock is set) followed by its place.
 Yapfast doesn't fetch `/guilds/{id}/scheduled-events` and doesn't draw
 Discord's event cards, so interest counts aren't shown.
+
+Server Boosts, or Server Boost first in the header's dropdown (set apart by
+a line, while Discord is connected) as in Discord's client, opens a dialog
+with the server's level ("No Level" or "Level N", `premium_tier`) and its
+boosts (`premium_subscription_count`, kept whether or not the progress bar
+shows), a bar to Level 3 marked where each level starts, at Discord's 2, 7
+and 14 boosts, how many more the next level takes, and each level's perks,
+those reached marked. Boosting itself is left to Discord's client, which
+sells it, so the dialog offers no button for it.
 
 ## A chat's first message
 
@@ -390,18 +452,25 @@ isn't a Community server (`COMMUNITY` among its `features`) has neither the
 choice nor the filter, as in Discord's client.
 
 With Show All Channels off, the server's own `flags` in the user guild
-settings hold `OPT_IN_CHANNELS_ON`, `1 << 14`, and the list shows a text
-channel only if its override, or its category's, holds `OPT_IN_ENABLED`,
-`1 << 12`; its threads go with it. One left out still shows while it, or a
-thread of it, is open or mentions the account, and a pinned channel shows
-in the pinned section all the same. A channel left out marks the server on
-the rail only with its mentions, not its unread messages. Voice channels
-all show. Discord's
-client differs in where it puts some of these: a channel left out that's
-open or mentions the account shows in a "Suggested" section at the top,
-which also suggests new channels, and the voice channels not followed show
-in a section of their own after the categories. Yapfast keeps each in its
-category.
+settings hold `OPT_IN_CHANNELS_ON`, `1 << 14`, and a text or voice channel
+shows in its category only if its override, or its category's, holds
+`OPT_IN_ENABLED`, `1 << 12`; its threads go with it. One left out still
+shows while it, or a thread of it, is open or mentions the account, and a
+pinned channel shows in the pinned section all the same. A channel left
+out marks the server on the rail only with its mentions, not its unread
+messages. A category whose channels are all left out loses its heading.
+
+The voice channels left out list after the categories instead, as in
+Discord's client (the voice section of its guild channels store, folded
+by `ChannelListVoiceCategoryStore`): every one the account may see, under
+its category's name, then a Hide Voice Channels button. The section starts
+folded, showing under "Active Now" only the channels with people in them,
+and its button says Show All. Discord's client keeps the fold per server
+on the device; Yapfast keeps it with the folded categories. Discord's
+client puts a channel left out that's open or mentions the account in a
+"Suggested" section at the top, which also suggests new channels; Yapfast
+keeps it in its category, a voice channel only while the voice section is
+folded and nobody is in it.
 
 A channel's menu then offers Remove from channel list or Add to channel
 list, after pinning, by its own flag, or Unfollow channel category when its
@@ -421,7 +490,8 @@ onboarding's default channels, which Yapfast doesn't fetch.
 `ChatRoom::unlisted` marks a channel left out, and each thread of it, worked
 out with the pinned channels when the server's snapshot changes, rather than a
 list of their ids on the server. The channel list drops them as it drops muted
-channels in a server that hides them (`AppState::scoped_rooms`).
+channels in a server that hides them (`AppState::scoped_rooms`), and lists the
+voice ones `AppState::unfollowed_voice` gives in the voice section.
 
 ### Browse Channels
 
@@ -441,7 +511,8 @@ Ticking or clearing writes what a channel's menu writes, but it also
 turns Show All Channels off, as Discord's client does, in one `PATCH
 /users/@me/guilds/{guild}/settings` with the server's `flags` and the
 channel's. With Show All Channels on and nothing followed every box shows
-ticked, and clearing one follows every other channel the account sees.
+ticked. Clearing a channel follows every other channel the account sees.
+Clearing a category follows the visible channels outside that category.
 Discord's client lets a page of changes wait and sends them when it
 closes; Yapfast sends each at once and ticks the box when Discord confirms
 it. Its "Channels & Roles" tab of onboarding questions, the Create button
@@ -505,7 +576,9 @@ and Windows, so Yapfast asks the X server, or Windows, while files hover. Its
 button shows it in place of the channel, and closing it, or opening another
 channel, brings the member list back. A thread the account isn't in is read
 with `GET /channels/{id}` and listed while it shows, so it reads and marks read
-like any other; writing in it joins it, as Discord does.
+like any other; writing in it joins it, as Discord does. The side panel
+acknowledges the thread only while its newest message shows in the focused
+window, as Discord's client acknowledges a channel only at its bottom.
 
 A thread's menu offers Join thread, or Leave thread for one the account is in,
 after Mark as read, as Discord's client does (its `thread-context` menu). So
@@ -569,8 +642,8 @@ objects the list found, from which a thread opens without another `GET
 ### Starting a thread
 
 A thread starts as in Discord's client, from three places: Create Thread in
-a message's menu, the list of threads' Create button (and its empty
-list's Create Thread), and Create Thread in the composer's + menu, which
+a message's menu, the list of threads' Create button (which uses the
+channel named by the list, and its empty list's Create Thread), and Create Thread in the composer's + menu, which
 then also holds Upload a File. Each opens Discord's "New Thread" form beside
 the channel, in place of its member list (`application/threads.rs`,
 `new_thread_view` in `crates/yapfast-iced/src/thread.rs`): Thread Name, up
@@ -608,9 +681,9 @@ ordinary message in it.
 
 A forum (type 15) lists among the text channels, by its position, with its
 own icon, and shows its posts in place of messages, as Discord's client
-does (`application/forum.rs`, `ForumPanel`). A media channel (type 16) has
-a forum's fields and is one here, with its own icon and a forum's list of
-cards, where Discord's client shows a gallery. Its posts are public threads
+does (`application/forum.rs`, `forum.rs`). A media channel (type 16) has
+a forum's fields and is one here, with its own icon, always in gallery layout.
+Its posts are public threads
 whose parent is the forum, so everything above holds for them: the forum's row
 counts its unread posts, and a post's messages tag the post's author "OP";
 posts the
@@ -618,26 +691,49 @@ account is in list under the forum in the sidebar, the active ones come
 with THREAD_LIST_SYNC once the server is subscribed (with `threads`, but
 no channel, since a forum has no member list), and archived ones come a
 page of 25 at a time from `GET /channels/{id}/threads/search`, as a
-channel's list of threads asks. The service keeps the forum's tags
+channel's list of threads asks, with the tags picked joined by commas in
+one `tag` and the forum's `tag_setting`, as Discord's client sends them.
+The service keeps the forum's tags
 (`available_tags`), whether a post must take one (flag 16), its default
-sort order and its default reaction, and each post's `applied_tags` and
+sort order, its default layout (`default_forum_layout`, 2 for gallery), its
+tag setting (`default_tag_setting`, `match_some` unless it says `match_all`)
+and its default reaction, and each post's `applied_tags` and
 whether it's pinned (flag 2). A post's first message has the post's own id
 and isn't counted in its `message_count`.
 
+Below the search bar, a row holds "Sort & View" ("Sort" in a media
+channel) and the forum's tags, with Clear while any is picked. Sort & View
+switches between "Recently Active" and "Date Posted", and in a forum between
+"List View" and "Gallery View"; they start as the forum's defaults say and
+are forgotten as the forum is left. Picking tags keeps the posts with some
+of them, or with all of them when the forum's tag setting says
+`match_all`, as Discord's client filters its posts, and asks for the older
+posts, and the search that shows, again with them. Changing the sort asks
+for nothing: Discord's client asks for older posts by their latest message
+either way and sorts those it has. Discord's menu also lets a member switch
+the tag setting and reset all three; Yapfast doesn't yet.
+
 The forum shows its active posts, the pinned one first, then by latest
-message, or by when they were made if the forum sorts by creation, then
-"Older posts", the archived ones by latest message, then what a search of
+message, or by when they were made when sorted so, then
+"Older posts", the archived ones in the same order, then what a search of
 their titles finds while one shows. Each card shows, as Discord's list
 layout does: a pin for a pinned post and its first three tags, "+N" for
-more; its title, bright when the account opened it and has messages to
-read there, and "NEW" for a post made since the forum was last read that
-the account never opened (it has no read state of its own); the first
-message's author in their role colour and its text, or "Original message
-was deleted"; the reaction most given, with super reactions, or the
+more; its title and first message's author and preview, bright only for
+an active post with messages to read (one never opened has them all), so
+muted for a read post and for every archived one; "NEW" for a post made
+since the forum was last read that has no read state of its own; the
+reaction most given, with super reactions, or the
 forum's default reaction without a count; the replies; how long ago it was
 last active, or made; and its first picture, a 72px thumbnail from a file
-or an embed. Clicking a card opens the post beside the forum, as Discord's
-does, and Shift-click in its place.
+or an embed. In gallery layout (default for forums with
+`default_forum_layout == 2` and always for media channels), posts lay out in
+responsive columns of cards topped by a larger cover image (or a spoiler
+placeholder, or a text preview box when the post has no picture), followed by
+the title, tags, and reaction/reply/time footer. Clicking a card opens the
+post beside the forum, as Discord's does, and Shift-click in its place.
+
+The author keeps their role colour on read cards too. A deleted first
+message shows "Original message was deleted" in the preview.
 
 First messages, as Discord's client gets them: an archived page or a
 search brings its posts' `first_messages`; the active posts' come from
@@ -684,6 +780,33 @@ first, with Discord's words, then sends `DELETE /users/@me/guilds/{id}` with
 such a GUILD_DELETE, and Yapfast goes to the DMs if it was open. The owner
 isn't offered it: Discord has them transfer or delete the server instead.
 
-A server's privacy settings, which Discord's menu also has, are left for
-later: they live in the settings protobuf's guild entries, which Yapfast
-would have to read and write back whole, beyond a menu's reach.
+## Privacy settings
+
+Privacy settings, in a server's menu and header dropdown right after
+Notification settings, opens a dialog with the four switches of Discord's
+server privacy dialog, in its words: Direct Messages, Message requests, Share
+my activity and Activity joining. As in Discord's client, Message requests
+shows off and can't be changed while Direct Messages is off.
+They live in `PreloadedUserSettings.privacy` (field 8), as four `repeated
+fixed64` restriction lists (`restricted_guild_ids` field 3,
+`activity_restricted_guild_ids` field 13,
+`activity_joining_restricted_guild_ids` field 15, and
+`message_request_restricted_guild_ids` field 16): a server listed in one has
+that switch off. Toggling a switch reads `GET /users/@me/settings-proto/1`,
+updates only those lists while preserving every other field in `privacy`, and
+writes field 8 back whole with `PATCH /users/@me/settings-proto/1`, as
+Discord's client sends a settings group whole; Discord broadcasts
+`USER_SETTINGS_PROTO_UPDATE` back.
+
+## Server Discovery
+
+The Discover tile at the foot of the server rail opens Discord's public server
+directory (`DmScreen::Discover`, `application/join.rs`, `discover.rs`). It
+fetches discoverable communities from `GET /discoverable-guilds` and searches
+with `GET /discoverable-guilds/search`, paging through results with `offset`
+and `limit`. As Discord's client does, the directory takes the category as
+`categories` and answers with `total`; search takes it as `category_id` and
+answers with `total_count`. Load more and the category buttons keep to the
+query last searched, not what the field holds since. Clicking a card either opens
+the server if the account is already a member or opens its public invite/server
+page in the system browser. State is dropped on sign-out.

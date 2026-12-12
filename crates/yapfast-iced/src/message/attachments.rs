@@ -117,7 +117,8 @@ fn cells<'a>(
                     ctx.shot(
                         Shot::new(attachment.preview.as_ref(), natural)
                             .fit(media::Fit::Contain)
-                            .covered(covered),
+                            .covered(covered)
+                            .worded(cover_words(ctx, message)),
                     ),
                 )
                 .width(cell.width)
@@ -130,7 +131,8 @@ fn cells<'a>(
             None => ctx.shot(
                 Shot::new(attachment.preview.as_ref(), cell.size())
                     .radius(CELL_RADIUS)
-                    .covered(covered),
+                    .covered(covered)
+                    .worded(cover_words(ctx, message)),
             ),
         };
         let mut shot: Element<'a, Message> = if covered {
@@ -176,10 +178,10 @@ fn cells<'a>(
             .into();
         }
         // Discord marks an animated picture's corner with GIF while it
-        // isn't playing (animations off, or the window not in front) and
-        // the message isn't pointed at, when the favourite star takes its
+        // isn't playing (animations or GIFs off, the window not in front,
+        // or played only on hover) and the message isn't pointed at, when the favourite star takes its
         // place.
-        if !ctx.plays
+        if !(ctx.plays_kind(crate::layout::AnimationKind::Gif) && !ctx.plays_on_hover())
             && !pointed
             && !covered
             && !attachment.video
@@ -253,14 +255,48 @@ fn favorite_star<'a>(
         .into()
 }
 
-/// Whether a message's attachment `at` is a spoiler not yet uncovered.
+/// Whether a message's attachment `at` is a spoiler not yet uncovered, or a
+/// picture a plugin covers (`blur_media`) not yet clicked.
 pub fn covered(ctx: crate::ctx::Ctx<'_>, message: &ChatMessage, at: usize) -> bool {
-    message.attachments[at].spoiler
+    (message.attachments[at].spoiler || plugin_blurs(ctx, message))
         && !ctx
             .lanes
             .timeline
             .revealed
             .contains(&reveal_key(&message.item, at))
+}
+
+/// The words a plugin's cover over this message's pictures says, when it
+/// gave some: the cover says "SPOILER" otherwise.
+pub fn cover_words<'a>(ctx: crate::ctx::Ctx<'a>, message: &ChatMessage) -> Option<&'a str> {
+    plugin_words(ctx, message)
+}
+
+#[cfg(feature = "plugins")]
+fn plugin_words<'a>(ctx: crate::ctx::Ctx<'a>, message: &ChatMessage) -> Option<&'a str> {
+    ctx.state
+        .plugin_slots
+        .as_ref()
+        .and_then(|slots| slots.cover_words(&message.item))
+}
+
+#[cfg(not(feature = "plugins"))]
+fn plugin_words<'a>(_: crate::ctx::Ctx<'a>, _: &ChatMessage) -> Option<&'a str> {
+    None
+}
+
+/// Whether a plugin covers this message's pictures until they are clicked.
+#[cfg(feature = "plugins")]
+fn plugin_blurs(ctx: crate::ctx::Ctx<'_>, message: &ChatMessage) -> bool {
+    ctx.state
+        .plugin_slots
+        .as_ref()
+        .is_some_and(|slots| slots.hidden(&message.item).blur)
+}
+
+#[cfg(not(feature = "plugins"))]
+fn plugin_blurs(_: crate::ctx::Ctx<'_>, _: &ChatMessage) -> bool {
+    false
 }
 
 /// A message's picture `at`, drawn as `shot`: while covered a click
@@ -317,11 +353,11 @@ pub(super) fn media_press<'a>(
 pub(super) fn stickers<'a>(
     ctx: crate::ctx::Ctx<'a>,
     message: &'a ChatMessage,
+    attachments: &'a [yapfast_core::chat::Attachment],
 ) -> Option<Element<'a, Message>> {
     let mut stickers = row![].spacing(8);
     let mut any = false;
-    for (index, attachment) in message
-        .attachments
+    for (index, attachment) in attachments
         .iter()
         .enumerate()
         .filter(|(_, attachment)| attachment.placement == Placement::Sticker)
@@ -329,7 +365,12 @@ pub(super) fn stickers<'a>(
         any = true;
         let size = Size::new(STICKER, STICKER);
         let shown = match attachment.preview.as_ref() {
-            Some(picture) => ctx.shot(Shot::new(Some(picture), size).fit(Fit::Contain).bare()),
+            Some(picture) => ctx.shot(
+                Shot::new(Some(picture), size)
+                    .fit(Fit::Contain)
+                    .bare()
+                    .animation_kind(crate::layout::AnimationKind::Sticker),
+            ),
             None => ctx.shot(Shot::new(None, size).radius(12.0)),
         };
         // A click opens its card under it.
@@ -339,6 +380,11 @@ pub(super) fn stickers<'a>(
         ));
         let pressable = iced::widget::mouse_area(shown)
             .on_press(open)
+            .on_right_press(Message::Image(crate::image_viewer::Event::Menu(
+                message.item.clone(),
+                index,
+                false,
+            )))
             .interaction(iced::mouse::Interaction::Pointer);
         stickers = stickers.push(crate::widgets::Spot::new(pressable, ctx.link_spot).by_press());
     }
@@ -352,6 +398,29 @@ pub fn file_card<'a>(
     item: &str,
     index: usize,
     attachment: &'a Attachment,
+) -> Element<'a, Message> {
+    let theme = ctx.look.theme;
+    let (ground, edge) = (theme.sidebar, theme.edge);
+    container(file_row(ctx, item, index, attachment, Icon::File))
+        .padding(Padding {
+            top: 12.0,
+            bottom: 12.0,
+            left: 12.0,
+            right: 8.0,
+        })
+        .max_width(FILE_CARD_WIDTH)
+        .style(move |_| crate::style::outlined(ground, edge, 8.0))
+        .into()
+}
+
+/// What a file's card says of it, on one row: `icon` in the accent, its
+/// name and size, and Save.
+pub fn file_row<'a>(
+    ctx: crate::ctx::Ctx<'a>,
+    item: &str,
+    index: usize,
+    attachment: &'a Attachment,
+    icon: Icon,
 ) -> Element<'a, Message> {
     let theme = ctx.look.theme;
     let size = attachment.size.map(chat::file_size);
@@ -376,8 +445,8 @@ pub fn file_card<'a>(
                 .color(theme.muted),
         );
     }
-    let card = row![
-        ctx.look.glyph(Icon::File, FILE_ICON, theme.accent),
+    row![
+        ctx.look.glyph(icon, FILE_ICON, theme.accent),
         container(words).width(Length::Fill).clip(true),
         ctx.look
             .icon_button(
@@ -388,16 +457,6 @@ pub fn file_card<'a>(
             .size(32.0, 20),
     ]
     .spacing(12)
-    .align_y(Alignment::Center);
-    let (ground, edge) = (theme.sidebar, theme.edge);
-    container(card)
-        .padding(Padding {
-            top: 12.0,
-            bottom: 12.0,
-            left: 12.0,
-            right: 8.0,
-        })
-        .max_width(FILE_CARD_WIDTH)
-        .style(move |_| crate::style::outlined(ground, edge, 8.0))
-        .into()
+    .align_y(Alignment::Center)
+    .into()
 }
