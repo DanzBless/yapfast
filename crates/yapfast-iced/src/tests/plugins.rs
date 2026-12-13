@@ -1455,7 +1455,7 @@ fn the_title_and_a_playing_sound_name_their_plugin() {
         suffix: "ready in 1.2 s".into(),
     });
     let title = app.title(iced::window::Id::unique());
-    assert!(title.ends_with("Yapfast · ready in 1.2 s"), "{title}");
+    assert!(title.ends_with("Discord Rust · ready in 1.2 s"), "{title}");
     app.client.app.state.plugin_playing = Some(PlayingShown {
         plugin,
         name: "Extras".into(),

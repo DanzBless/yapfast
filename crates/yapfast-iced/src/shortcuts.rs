@@ -382,7 +382,10 @@ mod tests {
     fn shift_escape_maps_to_mark_read_with_exact_shift_modifier() {
         let esc = Key::Named(key::Named::Escape);
         let physical = key::Physical::Code(key::Code::Escape);
-        assert_eq!(pressed(&esc, physical, Modifiers::SHIFT), Some(Shortcut::MarkRead));
+        assert_eq!(
+            pressed(&esc, physical, Modifiers::SHIFT),
+            Some(Shortcut::MarkRead)
+        );
         assert_eq!(pressed(&esc, physical, Modifiers::NONE), None);
         assert_eq!(
             pressed(&esc, physical, Modifiers::CTRL | Modifiers::SHIFT),

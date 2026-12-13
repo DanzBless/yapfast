@@ -490,7 +490,9 @@ impl App {
                 self.shell.token = desktop::desktop().tray_token();
                 self.open_window()
             }
-            Heard::Tray(TrayChoice::Mute) => crate::account::update(self, crate::account::Event::Mute),
+            Heard::Tray(TrayChoice::Mute) => {
+                crate::account::update(self, crate::account::Event::Mute)
+            }
             Heard::Tray(TrayChoice::Deafen) => {
                 crate::account::update(self, crate::account::Event::Deafen)
             }

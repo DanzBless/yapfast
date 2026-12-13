@@ -355,16 +355,17 @@ fn activity_art<'a>(
     } else {
         crate::style::round(radius)
     };
-    let mut large_layers = stack![
-        container(Space::new())
-            .width(side)
-            .height(side)
-            .style(move |_| iced::widget::container::Style {
-                background: Some(under.into()),
-                border,
-                ..Default::default()
-            })
-    ];
+    let mut large_layers =
+        stack![
+            container(Space::new())
+                .width(side)
+                .height(side)
+                .style(move |_| iced::widget::container::Style {
+                    background: Some(under.into()),
+                    border,
+                    ..Default::default()
+                })
+        ];
     if let Some(picture) =
         large.and_then(|large| ctx.picture(large, side as u32, side as u32, true))
     {
@@ -385,16 +386,13 @@ fn activity_art<'a>(
     if let Some(small) = small {
         outer = ring_at + ring;
         let ground = inks.ground;
-        let badge_inner: Element<'a, Message> = match ctx
-            .picture(small, small_side as u32, small_side as u32, true)
-        {
-            Some(picture) => {
-                Pic::new(picture, Size::new(small_side, small_side))
+        let badge_inner: Element<'a, Message> =
+            match ctx.picture(small, small_side as u32, small_side as u32, true) {
+                Some(picture) => Pic::new(picture, Size::new(small_side, small_side))
                     .radius(small_side / 2.0)
-                    .into()
-            }
-            None => Space::new().into(),
-        };
+                    .into(),
+                None => Space::new().into(),
+            };
         let badge = container(badge_inner)
             .width(ring)
             .height(ring)

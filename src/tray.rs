@@ -628,7 +628,8 @@ mod windows {
 
     /// The icon's menu, at the pointer.
     fn menu(window: HWND) {
-        let shown = ICON.with_borrow(|icon| icon.as_ref().map(|icon| icon.shown).unwrap_or_default());
+        let shown =
+            ICON.with_borrow(|icon| icon.as_ref().map(|icon| icon.shown).unwrap_or_default());
         // SAFETY: the menu is made, shown and destroyed here, for a window of
         // this thread.
         let picked = unsafe {

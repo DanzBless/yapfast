@@ -899,7 +899,11 @@ mod tests {
         assert_eq!(looks.len(), 1);
         assert_eq!(
             words(&looks[0]),
-            ("Playing", "Roblox", vec!["Blox Fruits", "Level 2550 · Sea 3"])
+            (
+                "Playing",
+                "Roblox",
+                vec!["Blox Fruits", "Level 2550 · Sea 3"]
+            )
         );
         assert_eq!(
             looks[0].large_text.as_deref(),

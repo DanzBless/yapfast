@@ -237,8 +237,8 @@ fn group_card(
     let mut doing: Vec<(String, Doing<'_>)> = Vec::new();
     let mut spotify = false;
     for &friend in friends {
-        let Some(&activity) = yapfast_core::yapfast_discord::activity::shown(&friend.activities)
-            .first()
+        let Some(&activity) =
+            yapfast_core::yapfast_discord::activity::shown(&friend.activities).first()
         else {
             continue;
         };

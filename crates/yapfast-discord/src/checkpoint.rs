@@ -84,7 +84,10 @@ pub struct CheckpointSidekick {
 impl Checkpoint {
     /// Parses Discord's `GET /checkpoint` JSON payload.
     pub fn parse(value: &Value) -> Self {
-        let availability = value["availability"].as_str().unwrap_or_default().to_owned();
+        let availability = value["availability"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let character = &value["character"];
         let has_character = !character.is_null();
         let character_name = character["name"]
@@ -197,7 +200,10 @@ fn non_empty_str(value: &Value) -> Option<&str> {
 }
 
 fn parse_emoji(entry: &Value) -> Option<CheckpointEmoji> {
-    let raw = entry.get("emoji").filter(|e| e.is_object()).unwrap_or(entry);
+    let raw = entry
+        .get("emoji")
+        .filter(|e| e.is_object())
+        .unwrap_or(entry);
     let name = non_empty_str(&raw["name"])?.to_owned();
     let id = non_empty_str(&raw["id"]).map(str::to_owned);
     let animated = raw["animated"].as_bool().unwrap_or(false);
@@ -234,7 +240,10 @@ fn parse_game(entry: &Value) -> Option<CheckpointGame> {
 }
 
 fn parse_guild(entry: &Value) -> Option<CheckpointGuild> {
-    let guild = entry.get("guild").filter(|g| g.is_object()).unwrap_or(entry);
+    let guild = entry
+        .get("guild")
+        .filter(|g| g.is_object())
+        .unwrap_or(entry);
     let name = non_empty_str(&guild["name"])?.to_owned();
     let id = non_empty_str(&guild["id"]).unwrap_or_default().to_owned();
     let icon = non_empty_str(&guild["icon"])
@@ -253,7 +262,9 @@ fn parse_guild(entry: &Value) -> Option<CheckpointGuild> {
 
 fn parse_friend(user: &Value) -> Option<CheckpointFriend> {
     let id = non_empty_str(&user["id"])?.to_owned();
-    let username = non_empty_str(&user["username"]).unwrap_or_default().to_owned();
+    let username = non_empty_str(&user["username"])
+        .unwrap_or_default()
+        .to_owned();
     let name = non_empty_str(&user["global_name"])
         .map(str::to_owned)
         .unwrap_or_else(|| username.clone());
@@ -419,7 +430,12 @@ mod tests {
         let sidekick = parsed.sidekick.as_ref().expect("sidekick parsed");
         assert_eq!(sidekick.user.name, "Alex");
         assert_eq!(sidekick.user.tag.as_deref(), Some("SQUAD"));
-        assert!(sidekick.user.avatar.contains("/avatars/300000000000000003/"));
+        assert!(
+            sidekick
+                .user
+                .avatar
+                .contains("/avatars/300000000000000003/")
+        );
         assert_eq!(sidekick.messages_sent, 14);
 
         assert_eq!(parsed.top_users.len(), 1);

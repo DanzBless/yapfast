@@ -8,14 +8,17 @@
 use std::{cell::Cell, io::Cursor, time::Duration};
 
 use iced::{
-    Alignment, Background, Border, Color, Element, Length, Padding, Rectangle, Shadow, Task, Vector,
-    gradient,
+    Alignment, Background, Border, Color, Element, Length, Padding, Rectangle, Shadow, Task,
+    Vector, gradient,
     widget::{Space, button, column, container, opaque, row, stack, text},
     window,
 };
 use yapfast_core::{
     application::Action,
-    chat::{Checkpoint as CheckpointData, CheckpointEmoji, CheckpointFriend, CheckpointGame, CheckpointGuild},
+    chat::{
+        Checkpoint as CheckpointData, CheckpointEmoji, CheckpointFriend, CheckpointGame,
+        CheckpointGuild,
+    },
 };
 
 use crate::{
@@ -147,7 +150,10 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             }
             let Some(id) = app.shell.window else {
                 app.checkpoint.notice = Some("Window capture isn't available right now.".into());
-                return after(Duration::from_secs(3), Message::Checkpoint(Event::ClearNotice));
+                return after(
+                    Duration::from_secs(3),
+                    Message::Checkpoint(Event::ClearNotice),
+                );
             };
             app.checkpoint.capturing = true;
             app.checkpoint.notice = None;
@@ -162,8 +168,7 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
                 Ok(png) => match target {
                     CaptureTarget::Copy => {
                         crate::desktop::desktop().copy_picture(png);
-                        app.checkpoint.notice =
-                            Some("Screenshot copied to clipboard!".into());
+                        app.checkpoint.notice = Some("Screenshot copied to clipboard!".into());
                         after(
                             Duration::from_secs(3),
                             Message::Checkpoint(Event::ClearNotice),
@@ -183,9 +188,8 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
                                     return Ok(None);
                                 };
                                 let path = chosen.path().to_owned();
-                                std::fs::write(&path, &png).map_err(|error| {
-                                    format!("Could not save PNG: {error}")
-                                })?;
+                                std::fs::write(&path, &png)
+                                    .map_err(|error| format!("Could not save PNG: {error}"))?;
                                 Ok(path
                                     .file_name()
                                     .map(|file| file.to_string_lossy().into_owned()))
@@ -275,7 +279,11 @@ pub fn view<'a>(checkpoint: &'a Checkpoint, cx: Ctx<'a>) -> Option<Element<'a, M
 
     let poster_body: Element<'a, Message> = if cp_state.loading && cp_state.data.is_none() {
         loading_card(cx)
-    } else if let Some(error) = cp_state.error.as_deref().filter(|_| cp_state.data.is_none()) {
+    } else if let Some(error) = cp_state
+        .error
+        .as_deref()
+        .filter(|_| cp_state.data.is_none())
+    {
         error_card(cx, error)
     } else if let Some(data) = cp_state.data.as_deref() {
         if data.has_stats() {
@@ -419,8 +427,11 @@ fn poster_header<'a>(cx: Ctx<'a>, data: &'a CheckpointData) -> Element<'a, Messa
     };
 
     let avatar = cx.face(
-        Face::new(cx.account.avatar.as_deref(), display_name, 54.0)
-            .ring(Some((BLURPLE_RGB, 2.5, 2.0))),
+        Face::new(cx.account.avatar.as_deref(), display_name, 54.0).ring(Some((
+            BLURPLE_RGB,
+            2.5,
+            2.0,
+        ))),
     );
 
     let badge = container(
@@ -511,14 +522,14 @@ fn poster_header<'a>(cx: Ctx<'a>, data: &'a CheckpointData) -> Element<'a, Messa
 fn hero_metrics_row<'a>(cx: Ctx<'a>, data: &'a CheckpointData) -> Element<'a, Message> {
     let voice_sub = format_percentile(data.voice_percentile)
         .unwrap_or_else(|| format!("{} mins", format_commas(data.voice_minutes.round() as u64)));
-    let msg_sub = format_percentile(data.messages_percentile)
-        .unwrap_or_else(|| "messages sent".to_owned());
+    let msg_sub =
+        format_percentile(data.messages_percentile).unwrap_or_else(|| "messages sent".to_owned());
     let games_sub = match format_percentile(data.total_days_played_percentile) {
         Some(pct) => format!("{} games · {pct}", data.total_games_played),
         None => format!("{} games played", data.total_games_played),
     };
-    let emoji_sub = format_percentile(data.emojis_percentile)
-        .unwrap_or_else(|| "emojis sent".to_owned());
+    let emoji_sub =
+        format_percentile(data.emojis_percentile).unwrap_or_else(|| "emojis sent".to_owned());
 
     row![
         metric_tile(
@@ -620,7 +631,11 @@ fn top_games_panel<'a>(cx: Ctx<'a>, data: &'a CheckpointData) -> Element<'a, Mes
 
     let mut list = column![header].spacing(9);
     if data.top_games.is_empty() {
-        list = list.push(text("No games recorded this year.").size(12).color(INK_MUTED));
+        list = list.push(
+            text("No games recorded this year.")
+                .size(12)
+                .color(INK_MUTED),
+        );
     } else {
         for (index, game) in data.top_games.iter().take(5).enumerate() {
             list = list.push(game_row(cx, index, game, max_sessions));
@@ -670,7 +685,14 @@ fn game_row<'a>(
             background: Some(Background::Gradient(
                 gradient::Linear::new(iced::Degrees(90.0))
                     .add_stop(0.0, ACCENT_BLURPLE)
-                    .add_stop(1.0, if index == 0 { ACCENT_GOLD } else { ACCENT_VIOLET })
+                    .add_stop(
+                        1.0,
+                        if index == 0 {
+                            ACCENT_GOLD
+                        } else {
+                            ACCENT_VIOLET
+                        },
+                    )
                     .into(),
             )),
             border: round(2.0),
@@ -678,9 +700,12 @@ fn game_row<'a>(
         });
 
     let bar_row: Element<'a, Message> = if empty_portion > 0 {
-        row![bar_fill, Space::new().width(Length::FillPortion(empty_portion))]
-            .width(Length::Fill)
-            .into()
+        row![
+            bar_fill,
+            Space::new().width(Length::FillPortion(empty_portion))
+        ]
+        .width(Length::Fill)
+        .into()
     } else {
         bar_fill.into()
     };
@@ -701,14 +726,16 @@ fn game_row<'a>(
         text(format_commas(game.sessions))
             .size(12)
             .font(BOLD)
-            .color(if index == 0 { ACCENT_GOLD } else { INK_SECONDARY }),
+            .color(if index == 0 {
+                ACCENT_GOLD
+            } else {
+                INK_SECONDARY
+            }),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let details = column![label_line, track]
-        .spacing(4)
-        .width(Length::Fill);
+    let details = column![label_line, track].spacing(4).width(Length::Fill);
 
     row![rank, icon, details]
         .spacing(8)
@@ -744,8 +771,8 @@ fn emoji_chip<'a>(cx: Ctx<'a>, emoji: &'a CheckpointEmoji) -> Element<'a, Messag
         .and_then(|url| cx.picture(url, 26, 26, false))
     {
         Pic::square(picture, 26.0).into()
-    } else if let Some(picture) = yapfast_core::emoji::unicode_glyph(&emoji.name)
-        .and_then(|key| cx.emoji_picture(key, 26))
+    } else if let Some(picture) =
+        yapfast_core::emoji::unicode_glyph(&emoji.name).and_then(|key| cx.emoji_picture(key, 26))
     {
         Pic::square(picture, 26.0).into()
     } else {
@@ -876,12 +903,7 @@ fn featured_guild_row<'a>(cx: Ctx<'a>, guild: &'a CheckpointGuild) -> Element<'a
 
     let mut info = column![title_row].spacing(4).width(Length::Fill);
     if !stats_line.is_empty() {
-        info = info.push(
-            elide(stats_line)
-                .size(11)
-                .font(MEDIUM)
-                .color(INK_SECONDARY),
-        );
+        info = info.push(elide(stats_line).size(11).font(MEDIUM).color(INK_SECONDARY));
     }
 
     container(row![icon, info].spacing(10).align_y(Alignment::Center))
@@ -913,10 +935,17 @@ fn compact_guild_chip<'a>(
         None => cx.avatar_tinted(None, &guild.name, &guild.id, 22.0, 6.0, 1.0),
     };
 
-    let rank_color = if rank == 2 { ACCENT_SILVER } else { ACCENT_BRONZE };
+    let rank_color = if rank == 2 {
+        ACCENT_SILVER
+    } else {
+        ACCENT_BRONZE
+    };
     container(
         row![
-            text(format!("#{rank}")).size(10).font(BOLD).color(rank_color),
+            text(format!("#{rank}"))
+                .size(10)
+                .font(BOLD)
+                .color(rank_color),
             icon,
             elide(guild.name.as_str())
                 .size(12)
@@ -943,7 +972,10 @@ fn compact_guild_chip<'a>(
 fn sidekick_panel<'a>(cx: Ctx<'a>, data: &'a CheckpointData) -> Element<'a, Message> {
     let header = row![
         cx.look.glyph(Icon::Users, 14, ACCENT_CYAN),
-        text("SIDEKICK & SQUAD").size(11).font(BOLD).color(INK_MUTED),
+        text("SIDEKICK & SQUAD")
+            .size(11)
+            .font(BOLD)
+            .color(INK_MUTED),
     ]
     .spacing(6)
     .align_y(Alignment::Center);
@@ -1023,11 +1055,7 @@ fn sidekick_panel<'a>(cx: Ctx<'a>, data: &'a CheckpointData) -> Element<'a, Mess
 }
 
 fn squad_chip<'a>(cx: Ctx<'a>, friend: &'a CheckpointFriend) -> Element<'a, Message> {
-    let avatar = cx.face(Face::new(
-        Some(friend.avatar.as_str()),
-        &friend.name,
-        24.0,
-    ));
+    let avatar = cx.face(Face::new(Some(friend.avatar.as_str()), &friend.name, 24.0));
     container(
         row![
             avatar,
@@ -1053,11 +1081,7 @@ fn squad_chip<'a>(cx: Ctx<'a>, friend: &'a CheckpointFriend) -> Element<'a, Mess
     .into()
 }
 
-fn poster_footer<'a>(
-    cx: Ctx<'a>,
-    data: &'a CheckpointData,
-    claimed: bool,
-) -> Element<'a, Message> {
+fn poster_footer<'a>(cx: Ctx<'a>, data: &'a CheckpointData, claimed: bool) -> Element<'a, Message> {
     let right: Element<'a, Message> = if claimed {
         let label = match data.character_name.as_deref() {
             Some(name) => format!("Decoration Claimed · {name}"),
@@ -1196,9 +1220,8 @@ fn action_bar<'a>(checkpoint: &'a Checkpoint, cx: Ctx<'a>, width: f32) -> Elemen
                 },
                 ACCENT_BLURPLE,
                 INK_PRIMARY,
-                (!checkpoint.capturing).then_some(Message::Checkpoint(Event::Capture(
-                    CaptureTarget::Copy,
-                ))),
+                (!checkpoint.capturing)
+                    .then_some(Message::Checkpoint(Event::Capture(CaptureTarget::Copy))),
             ))
             .push(pill_button(
                 cx,
@@ -1206,9 +1229,8 @@ fn action_bar<'a>(checkpoint: &'a Checkpoint, cx: Ctx<'a>, width: f32) -> Elemen
                 "Save PNG",
                 PANEL_BG,
                 INK_PRIMARY,
-                (!checkpoint.capturing).then_some(Message::Checkpoint(Event::Capture(
-                    CaptureTarget::Save,
-                ))),
+                (!checkpoint.capturing)
+                    .then_some(Message::Checkpoint(Event::Capture(CaptureTarget::Save))),
             ));
     }
 
@@ -1517,7 +1539,9 @@ mod tests {
                     name: "party_cat".into(),
                     id: Some("100000000000000001".into()),
                     animated: true,
-                    picture: Some("https://cdn.discordapp.com/emojis/100000000000000001.png".into()),
+                    picture: Some(
+                        "https://cdn.discordapp.com/emojis/100000000000000001.png".into(),
+                    ),
                 },
             ],
             sidekick: Some(CheckpointSidekick {
@@ -1540,13 +1564,19 @@ mod tests {
             }],
         };
 
-        let _ = app.client.app.apply(CoreEvent::CheckpointLoaded(Ok(sample)));
+        let _ = app
+            .client
+            .app
+            .apply(CoreEvent::CheckpointLoaded(Ok(sample)));
         let _ = app.sync();
 
         let urls = pictures(&app);
         assert!(urls.iter().any(|u| u.contains("/app-icons/1/abc.png")));
         assert!(urls.iter().any(|u| u.contains("/icons/2/def.png")));
-        assert!(urls.iter().any(|u| u.contains("/emojis/100000000000000001.png")));
+        assert!(
+            urls.iter()
+                .any(|u| u.contains("/emojis/100000000000000001.png"))
+        );
         assert!(urls.iter().any(|u| u.contains("/avatars/3/ghi.png")));
         assert!(urls.iter().any(|u| u.contains("/avatars/4/jkl.png")));
 
